@@ -136,6 +136,8 @@ fail_under = 80
 
 [tool.pyright]
 typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
 # Unknown-* rules only measure third-party stub completeness
 reportUnknownVariableType = false
 reportUnknownMemberType = false
