@@ -113,6 +113,12 @@ Engine and data-type choices via ``knn_index_body(..., engine=..., space_type=..
 * ``data_type``: ``float`` (default) or ``byte``. Signatures are int8, so
   ``byte`` is lossless and ~4x smaller in memory (requires OpenSearch ≥ 2.9).
 
+Do not combine ``engine="faiss"`` with ``space_type="cosinesimil"`` on
+OpenSearch 3. The server normalizes the vector visible in ``_source`` there,
+so the client-side rescore no longer compares the original int8 signature and
+even exact matches can be filtered out. Use ``lucene`` for cosine space, or
+keep ``faiss`` with the default ``l2`` space.
+
 Both OpenSearch 2.x and 3.x accept the mapping ``knn_index_body()`` produces
 — method parameters live in the field mapping, the style OpenSearch 3
 requires (index-level ``knn.algo_param.*`` settings were removed in 3.0).

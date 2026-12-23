@@ -5,12 +5,13 @@ into a hybrid k-NN index, then verifies both the classic word driver and the
 new knn driver can search the migrated index.
 """
 
+import os
 from contextlib import suppress
 
 import pytest
 import tools.migrate_to_knn as migrate_tool
 
-from .helpers import MAPPINGS, make_backend, random_index_name, wait_until_ready
+from .helpers import MAPPINGS, OPENSEARCH_URLS, make_backend, random_index_name, wait_until_ready
 
 pytestmark = pytest.mark.integration
 
@@ -102,8 +103,11 @@ def test_migrate_os_to_os_knn(os_backend, requires_download):
     dst = random_index_name("test_mig_dst")
 
     try:
-        stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION)
+        stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION, data_type="byte")
         assert stats["indexed"] == 2
+        mapping = os_backend.client.indices.get_mapping(index=dst)
+        signature_mapping = mapping[dst]["mappings"]["properties"]["signature"]
+        assert signature_mapping["data_type"].lower() == "byte"
 
         os_backend.client.indices.refresh(index=dst)
 
@@ -160,6 +164,18 @@ def test_migrate_os2_to_os3_knn(os_backend, os3_backend, requires_download):
         _teardown(os3_backend.client, dst, os3_backend.exc)
 
 
+def test_migrate_rejects_plain_existing_target(os_backend):
+    """An existing non-kNN target is rejected before documents can be appended."""
+    wait_until_ready(os_backend.client, "opensearch")
+    dst = random_index_name("test_mig_plain_dst")
+    os_backend.client.indices.create(index=dst)
+    try:
+        with pytest.raises(ValueError, match="knn_vector"):
+            migrate_tool.migrate_index(os_backend.client, os_backend.client, "unused-source", dst, dimension=DIMENSION)
+    finally:
+        _teardown(os_backend.client, dst, os_backend.exc)
+
+
 def test_migrate_nmslib_rejected_on_os3(os_backend, os3_backend, requires_download):
     """nmslib is blocked for new indexes on OpenSearch 3 — fail fast."""
     wait_until_ready(os_backend.client, "opensearch")
@@ -196,6 +212,45 @@ def test_migrate_rerun_is_idempotent(os_backend, requires_download):
         _teardown(os_backend.client, dst, os_backend.exc)
 
 
+def test_migrate_skip_existing_and_cli_delete_source(os_backend, requires_download):
+    """Resume mode skips migrated ids; the CLI deletes the source only after verification."""
+    wait_until_ready(os_backend.client, "opensearch")
+
+    src = _seed_word_index(os_backend, images=("test1.jpg",))
+    dst = random_index_name("test_mig_dst")
+
+    try:
+        stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION)
+        assert stats["indexed"] == 1
+
+        driver = os_backend.driver(os_backend.client, index=src)
+        driver.add_image("test2.jpg", refresh_after=True)
+
+        stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION, skip_existing=True)
+        assert stats == {"scanned": 2, "indexed": 1, "skipped": 1}
+
+        env_var, default_url = OPENSEARCH_URLS["opensearch"]
+        url = os.environ.get(env_var, default_url)
+        rc = migrate_tool.main([
+            "--source-url",
+            url,
+            "--source-index",
+            src,
+            "--target-url",
+            url,
+            "--target-index",
+            dst,
+            "--skip-existing",
+            "--delete-source",
+        ])
+        assert rc == 0
+        assert not os_backend.client.indices.exists(index=src)
+        assert os_backend.client.count(index=dst)["count"] == 2
+    finally:
+        _teardown(os_backend.client, src, os_backend.exc)
+        _teardown(os_backend.client, dst, os_backend.exc)
+
+
 def test_migrate_sliced(os_backend, requires_download):
     """slices > 1 fans the scan out into parallel sliced scrolls — every doc lands exactly once."""
     wait_until_ready(os_backend.client, "opensearch")
@@ -212,3 +267,106 @@ def test_migrate_sliced(os_backend, requires_download):
     finally:
         _teardown(os_backend.client, src, os_backend.exc)
         _teardown(os_backend.client, dst, os_backend.exc)
+
+
+def test_migrate_rejects_faiss_cosinesimil_on_os3(os_backend, os3_backend, requires_download):
+    """faiss/cosinesimil rewrites _source on OS3 and cannot be rescored correctly."""
+    wait_until_ready(os_backend.client, "opensearch")
+    wait_until_ready(os3_backend.client, "opensearch3")
+
+    src = _seed_word_index(os_backend, images=("test1.jpg",))
+    dst = random_index_name("test_mig_os3")
+
+    try:
+        with pytest.raises(ValueError, match="cosinesimil"):
+            migrate_tool.migrate_index(os_backend.client, os3_backend.client, src, dst, dimension=DIMENSION, engine="faiss", space_type="cosinesimil")
+        assert not os3_backend.client.indices.exists(index=dst)
+    finally:
+        _teardown(os_backend.client, src, os_backend.exc)
+        _teardown(os3_backend.client, dst, os3_backend.exc)
+
+
+def test_migrate_rejects_existing_faiss_cosinesimil_target_on_os3(os_backend, os3_backend):
+    """The guard also applies when appending into a pre-created target index."""
+    wait_until_ready(os3_backend.client, "opensearch3")
+    from image_match.opensearch_knn_driver import knn_index_body
+
+    dst = random_index_name("test_mig_os3_existing")
+    os3_backend.client.indices.create(index=dst, body=knn_index_body(DIMENSION, engine="faiss", space_type="cosinesimil"))
+    try:
+        with pytest.raises(ValueError, match="cosinesimil"):
+            migrate_tool.migrate_index(os_backend.client, os3_backend.client, "unused-source", dst, dimension=DIMENSION)
+    finally:
+        _teardown(os3_backend.client, dst, os3_backend.exc)
+
+
+@pytest.mark.parametrize("backend_name", ["opensearch", "opensearch3"])
+def test_migrate_custom_engine_space_and_data_type(backend_name, requires_download):
+    """Engine, space type, data type, and small batch sizes work end to end."""
+    backend = make_backend(backend_name)
+    wait_until_ready(backend.client, backend_name)
+
+    src = _seed_word_index(backend)
+    targets = []
+    try:
+        for engine, space_type, data_type in (("faiss", "l2", "byte"), ("lucene", "cosinesimil", "float")):
+            dst = random_index_name("test_mig_custom")
+            targets.append(dst)
+            stats = migrate_tool.migrate_index(
+                backend.client,
+                backend.client,
+                src,
+                dst,
+                dimension=DIMENSION,
+                engine=engine,
+                space_type=space_type,
+                data_type=data_type,
+                batch_size=1,
+            )
+            assert stats == {"scanned": 2, "indexed": 2, "skipped": 0}
+
+            mapping = backend.client.indices.get_mapping(index=dst)
+            signature_mapping = mapping[dst]["mappings"]["properties"]["signature"]
+            assert signature_mapping.get("data_type", "float").lower() == data_type
+            assert signature_mapping["method"]["engine"] == engine
+            assert signature_mapping["method"]["space_type"] == space_type
+
+            from image_match.opensearch_knn_driver import SignatureOpenSearchKNN
+
+            r = SignatureOpenSearchKNN(backend.client, index=dst).search_image("test1.jpg")
+            assert r[0]["path"] == "test1.jpg"
+            assert r[0]["dist"] == 0.0
+    finally:
+        _teardown(backend.client, src, backend.exc)
+        for dst in targets:
+            _teardown(backend.client, dst, backend.exc)
+
+
+@pytest.mark.parametrize("backend_name", ["opensearch", "opensearch3"])
+def test_migrate_custom_signature_dimension(backend_name, requires_download):
+    """--dimension is not hardcoded to the default 648-length signature."""
+    backend = make_backend(backend_name)
+    wait_until_ready(backend.client, backend_name)
+
+    src = random_index_name("test_mig_dim_src")
+    dst = random_index_name("test_mig_dim_dst")
+    dimension = 5 * 5 * 8  # n_grid=5 with diagonal neighbors
+    backend.client.indices.create(index=src, body=MAPPINGS)
+    try:
+        driver = backend.driver(backend.client, index=src, n_grid=5)
+        driver.add_image("test1.jpg", refresh_after=True)
+
+        stats = migrate_tool.migrate_index(backend.client, backend.client, src, dst, dimension=dimension)
+        assert stats == {"scanned": 1, "indexed": 1, "skipped": 0}
+
+        mapping = backend.client.indices.get_mapping(index=dst)
+        assert mapping[dst]["mappings"]["properties"]["signature"]["dimension"] == dimension
+
+        from image_match.opensearch_knn_driver import SignatureOpenSearchKNN
+
+        r = SignatureOpenSearchKNN(backend.client, index=dst, n_grid=5).search_image("test1.jpg")
+        assert r[0]["path"] == "test1.jpg"
+        assert r[0]["dist"] == 0.0
+    finally:
+        _teardown(backend.client, src, backend.exc)
+        _teardown(backend.client, dst, backend.exc)

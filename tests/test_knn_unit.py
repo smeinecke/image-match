@@ -203,3 +203,58 @@ def test_migrate_index_rejects_nmslib_on_opensearch3():
     mod._helpers_for = lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, []))
     mod.migrate_index(source, target, "src", "dst", engine="nmslib")
     target.indices.create.assert_called_once()
+
+
+def test_migrate_index_rejects_faiss_cosinesimil_on_opensearch3(monkeypatch):
+    mod = _load_migration_tool()
+
+    source = MagicMock()
+    source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    target = MagicMock()
+    target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
+    target.indices.exists.return_value = False
+    monkeypatch.setattr(mod, "_helpers_for", lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, [])))
+
+    target.info.return_value = {"version": {"distribution": "opensearch", "number": "3.0.0"}}
+    with pytest.raises(ValueError, match="cosinesimil"):
+        mod.migrate_index(source, target, "src", "dst", engine="faiss", space_type="cosinesimil")
+    target.indices.create.assert_not_called()
+
+    # OpenSearch 2 keeps the original vector in _source, so the combination
+    # remains valid there.
+    target.info.return_value = {"version": {"distribution": "opensearch", "number": "2.19.0"}}
+    mod.migrate_index(source, target, "src", "dst", engine="faiss", space_type="cosinesimil")
+    assert target.indices.create.call_count == 1
+
+    # Other engines can use cosinesimil on OpenSearch 3 because they do not
+    # rewrite the vector exposed in _source.
+    target.info.return_value = {"version": {"distribution": "opensearch", "number": "3.0.0"}}
+    mod.migrate_index(source, target, "src", "dst", engine="lucene", space_type="cosinesimil")
+    assert target.indices.create.call_count == 2
+
+
+def test_migrate_index_rejects_existing_faiss_cosinesimil_target_on_opensearch3():
+    mod = _load_migration_tool()
+
+    source = MagicMock()
+    source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    target = MagicMock()
+    target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
+    target.indices.exists.return_value = True
+    target.info.return_value = {"version": {"distribution": "opensearch", "number": "3.0.0"}}
+    target.indices.get_mapping.return_value = {
+        "dst": {
+            "mappings": {
+                "properties": {
+                    "signature": {
+                        "type": "knn_vector",
+                        "dimension": 4,
+                        "method": {"name": "hnsw", "engine": "faiss", "space_type": "cosinesimil"},
+                    }
+                }
+            }
+        }
+    }
+
+    with pytest.raises(ValueError, match="cosinesimil"):
+        mod.migrate_index(source, target, "src", "dst", dimension=4)

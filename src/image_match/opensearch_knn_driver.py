@@ -24,8 +24,11 @@ def knn_index_body(dimension: int, engine: str = "lucene", space_type: str = "l2
         engine (Optional[str]): knn engine — 'lucene' (default, no native deps)
             or 'faiss'; 'nmslib' is OS2-only and rejected for new indexes on
             OpenSearch 3
-        space_type (Optional[str]): vector space — 'l2' (default) or
-            'cosinesimil'/'innerproduct'/'hamming' depending on engine
+        space_type (Optional[str]): vector space - 'l2' (default) or
+            'cosinesimil'/'innerproduct'/'hamming' depending on engine.
+            Do not use faiss/cosinesimil on OpenSearch 3: the normalized
+            vector stored in _source is incompatible with client-side
+            normalized-distance rescoring
         data_type (Optional[str]): knn_vector data type — 'float' (default) or
             'byte' (4x smaller; signatures are int8 so 'byte' fits losslessly;
             requires OpenSearch >= 2.9)

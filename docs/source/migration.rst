@@ -49,6 +49,8 @@ Options:
     rejected when the target runs OpenSearch 3+ (see below)
 ``--space-type``
     vector space: ``l2`` (default), ``cosinesimil``, ``innerproduct``, ...
+    ``faiss`` + ``cosinesimil`` is rejected for OpenSearch 3+ targets (see
+    below)
 ``--data-type``
     knn_vector data type: ``float`` (default) or ``byte`` — signatures are
     int8, so ``byte`` is lossless and ~4x smaller in memory
@@ -111,6 +113,10 @@ OpenSearch 3.0 removed several k-NN index settings (``knn.algo_param.*``) and
   block applies only to new index creation — but reindex/migration is the
   moment to switch engines.
 * ``index.knn: true`` is still required on OS3; the tool sets it.
+* Do not choose ``--engine faiss --space-type cosinesimil`` for an OS3
+  target. OS3 normalizes the vector visible in ``_source``, which breaks the
+  client-side normalized-distance rescore; the tool fails fast instead of
+  creating an index that cannot even return exact matches reliably.
 
 Manual alternative
 ------------------

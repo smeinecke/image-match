@@ -120,6 +120,45 @@ def _resilient_bulk(bulk: Any, client: Any, actions: list[dict[str, Any]], max_a
     return _resilient_call(bulk, client, actions, max_attempts=max_attempts)
 
 
+def _validate_existing_knn_mapping(client: Any, index: str, dimension: int) -> dict[str, Any]:
+    """Require an existing migration target to have the expected knn_vector mapping."""
+    response = client.indices.get_mapping(index=index)
+    index_mapping = response.get(index)
+    if index_mapping is None and response:
+        index_mapping = next(iter(response.values()))
+    signature_mapping = (index_mapping or {}).get("mappings", {}).get("properties", {}).get("signature", {})
+    try:
+        actual_dimension = int(signature_mapping.get("dimension"))
+    except (TypeError, ValueError):
+        actual_dimension = None
+    if signature_mapping.get("type") != "knn_vector" or actual_dimension != dimension:
+        raise ValueError(f"target index '{index}' does not map 'signature' as a knn_vector with dimension {dimension}")
+    return signature_mapping
+
+
+def _engine_space(signature_mapping: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract normalized engine and space values from a knn_vector mapping."""
+    method = signature_mapping.get("method") or {}
+    if not isinstance(method, dict):
+        method = {}
+    engine = method.get("engine")
+    space_type = method.get("space_type") or signature_mapping.get("space_type")
+    return (
+        str(engine).lower() if engine is not None else None,
+        str(space_type).lower() if space_type is not None else None,
+    )
+
+
+def _reject_incompatible_faiss_cosine(server_type: str, major: int | None, engine: str | None, space_type: str | None) -> None:
+    """Reject a combination whose stored vector cannot be rescored correctly."""
+    if server_type == "opensearch" and major is not None and major >= 3 and engine == "faiss" and space_type == "cosinesimil":
+        raise ValueError(
+            "engine 'faiss' with space_type 'cosinesimil' is not supported on OpenSearch 3+ targets: "
+            "OpenSearch normalizes the stored signature vector, breaking client-side normalized-distance rescoring - "
+            "use engine 'lucene' for cosinesimil or keep faiss with the default 'l2' space"
+        )
+
+
 def migrate_index(
     source_client: Any,
     target_client: OpenSearch,
@@ -163,12 +202,15 @@ def migrate_index(
     scan, _ = _helpers_for(source_client)
     _, target_bulk = _helpers_for(target_client)
 
+    target_type, target_major = detect_server(target_client)
     if target_client.indices.exists(index=target_index):
+        signature_mapping = _validate_existing_knn_mapping(target_client, target_index, dimension)
+        _reject_incompatible_faiss_cosine(target_type, target_major, *_engine_space(signature_mapping))
         print(f"target index '{target_index}' already exists — appending into it")
     else:
-        target_type, target_major = detect_server(target_client)
         if target_type == "opensearch" and target_major is not None and target_major >= 3 and engine == "nmslib":
             raise ValueError("engine 'nmslib' is not supported on OpenSearch 3+ (blocked for new indexes since 3.0) — use 'lucene' or 'faiss'")
+        _reject_incompatible_faiss_cosine(target_type, target_major, engine.lower(), space_type.lower())
         target_client.indices.create(index=target_index, body=knn_index_body(dimension, engine, space_type, data_type))
 
     def _migrate_slice(slice_id: int | None) -> dict[str, int]:
@@ -211,15 +253,17 @@ def migrate_index(
         return stats
 
     if slices <= 1:
-        return _migrate_slice(None)
+        stats = _migrate_slice(None)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
 
-    from concurrent.futures import ThreadPoolExecutor
+        stats = {"scanned": 0, "indexed": 0, "skipped": 0}
+        with ThreadPoolExecutor(max_workers=slices) as pool:
+            for slice_stats in pool.map(_migrate_slice, range(slices)):
+                for key in stats:
+                    stats[key] += slice_stats[key]
 
-    stats = {"scanned": 0, "indexed": 0, "skipped": 0}
-    with ThreadPoolExecutor(max_workers=slices) as pool:
-        for slice_stats in pool.map(_migrate_slice, range(slices)):
-            for key in stats:
-                stats[key] += slice_stats[key]
+    target_client.indices.refresh(index=target_index)
     return stats
 
 
@@ -346,8 +390,6 @@ def main(argv: list[str] | None = None) -> int:
     if not verify_index(target, args.target_index, args.dimension):
         print("verification FAILED — target index left in place for inspection", file=sys.stderr)
         return 1
-
-    target.indices.refresh(index=args.target_index)
 
     if args.delete_source:
         print(f"deleting source index {args.source_index}")

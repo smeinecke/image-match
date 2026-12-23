@@ -539,6 +539,18 @@ def test_migrate_index_scan_and_bulk_call_args(monkeypatch):
     assert seen["actions"] == [{"_index": "dst", "_id": "1", "_source": {"signature": [0.0] * 4, "path": "a"}}]
 
 
+def test_migrate_index_refreshes_target_before_return(monkeypatch):
+    """A completed migration leaves the target searchable for immediate verification."""
+    mod = _migration_tool()
+    source, target = _fake_clients()
+    hits = [{"_id": "1", "_source": {"signature": [0.0] * 4, "path": "a"}}]
+    monkeypatch.setattr(mod, "_helpers_for", lambda c: (lambda *a, **k: iter(hits), lambda c, a: (len(a), [])))
+
+    stats = mod.migrate_index(source, target, "src", "dst", dimension=4)
+    assert stats["indexed"] == 1
+    target.indices.refresh.assert_called_once_with(index="dst")
+
+
 def test_migrate_index_skips_wrong_signature_shapes(monkeypatch):
     """Non-list signatures and wrong dimensions are skipped, not indexed."""
     mod = _migration_tool()
@@ -580,11 +592,24 @@ def test_migrate_index_nmslib_guard_matrix(monkeypatch):
     mod.migrate_index(source, target_with({"distribution": "opensearch", "number": "unknown"}), "s", "d", engine="nmslib")
 
 
+def test_migrate_index_existing_target_rejects_non_knn_mapping(monkeypatch):
+    """Appending into a plain index must fail before it can be mistaken for a k-NN migration."""
+    mod = _migration_tool()
+    source, target = _fake_clients()
+    target.indices.exists.return_value = True
+    target.indices.get_mapping.return_value = {"dst": {"mappings": {"properties": {}}}}
+    monkeypatch.setattr(mod, "_helpers_for", lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, [])))
+
+    with pytest.raises(ValueError, match="knn_vector"):
+        mod.migrate_index(source, target, "src", "dst", dimension=4)
+
+
 def test_migrate_index_existing_target_skips_nmslib_check(monkeypatch):
     """Appending into an existing index must not trip the engine guard."""
     mod = _migration_tool()
     source, target = _fake_clients()
     target.indices.exists.return_value = True  # index already exists
+    target.indices.get_mapping.return_value = {"dst": {"mappings": {"properties": {"signature": {"type": "knn_vector", "dimension": 648}}}}}
     monkeypatch.setattr(mod, "_helpers_for", lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, [])))
     # OS3 target + nmslib but index exists -> no error, no create
     stats = mod.migrate_index(source, target, "src", "dst", engine="nmslib")
@@ -722,7 +747,7 @@ def _main_clients(mod, monkeypatch):
 
 
 def test_main_success_path(monkeypatch):
-    """rc 0; parsed defaults flow into migrate_index; target is refreshed."""
+    """rc 0; parsed defaults flow into migrate_index and verification."""
     mod = _migration_tool()
     source, target, migrate_calls, verify_calls = _main_clients(mod, monkeypatch)
 
@@ -743,7 +768,6 @@ def test_main_success_path(monkeypatch):
     }
     # verify_index must get (target_client, target_index, dimension)
     assert verify_calls == [((target, "d", 648), {})]
-    target.indices.refresh.assert_called_once_with(index="d")
     source.indices.delete.assert_not_called()
 
 
@@ -753,6 +777,19 @@ def test_main_delete_source(monkeypatch):
     rc = mod.main([*_BASE_ARGV, "--delete-source"])
     assert rc == 0
     source.indices.delete.assert_called_once_with(index="s")
+
+
+def test_main_verifies_after_migration(monkeypatch):
+    """Verification runs only after migrate_index has completed its refresh."""
+    mod = _migration_tool()
+    _source, _target, _, _ = _main_clients(mod, monkeypatch)
+    events = []
+    monkeypatch.setattr(mod, "migrate_index", lambda *a, **kw: events.append("migrate") or {"scanned": 0, "indexed": 0, "skipped": 0})
+    monkeypatch.setattr(mod, "verify_index", lambda *a, **kw: events.append("verify") or True)
+
+    rc = mod.main(_BASE_ARGV)
+    assert rc == 0
+    assert events == ["migrate", "verify"]
 
 
 @pytest.mark.parametrize(
@@ -855,3 +892,19 @@ def test_main_explicit_source_type_auto(monkeypatch):
     argv = [a for i, a in enumerate(_BASE_ARGV) if not (_BASE_ARGV[i - 1] == "--source-type" or a == "--source-type")]
     rc = mod.main([*argv, "--source-type", "auto"])
     assert rc == 0
+
+
+def test_main_timeout_flows_to_all_clients(monkeypatch):
+    """--timeout configures the source probe/client and target client."""
+    mod = _migration_tool()
+    source, target, _, _ = _main_clients(mod, monkeypatch)
+    calls = []
+
+    def make_client(url, server_type, timeout=30):
+        calls.append((url, server_type, timeout))
+        return source if server_type == "elasticsearch" else target
+
+    monkeypatch.setattr(mod, "make_client", make_client)
+    rc = mod.main([*_BASE_ARGV, "--timeout", "180"])
+    assert rc == 0
+    assert calls == [("http://src", "elasticsearch", 180), ("http://dst", "opensearch", 180)]
