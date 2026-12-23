@@ -175,6 +175,38 @@ def test_preprocess_ndarray_color_and_gray():
     assert back.shape == gray.shape
 
 
+def test_preprocess_ndarray_integer_grayscale_is_normalized():
+    import numpy as np
+
+    arr = np.full((8, 8), 255, dtype=np.uint8)
+    gray = ImageSignature.preprocess_image(arr)
+    assert gray.shape == arr.shape
+    assert gray.dtype.kind == "f"
+    assert gray.max() == 1.0
+
+
+def test_preprocess_ndarray_narrow_grayscale_stays_two_dimensional():
+    import numpy as np
+
+    arr = np.zeros((5, 3), dtype=np.uint8)
+    gray = ImageSignature.preprocess_image(arr)
+    assert gray.shape == arr.shape
+
+
+def test_preprocess_ndarray_rgba_and_singleton_channel():
+    import numpy as np
+
+    rgba = np.zeros((5, 6, 4), dtype=np.uint8)
+    rgba[..., 0] = 255
+    rgb_gray = ImageSignature.preprocess_image(rgba[..., :3])
+    rgba_gray = ImageSignature.preprocess_image(rgba)
+    assert rgba_gray.shape == (5, 6)
+    assert np.array_equal(rgba_gray, rgb_gray)
+
+    one_channel = np.full((5, 6, 1), 255, dtype=np.uint8)
+    assert ImageSignature.preprocess_image(one_channel).shape == (5, 6)
+
+
 def test_preprocess_invalid_type():
     with pytest.raises(TypeError, match=r"\APath or image required\.\Z"):
         ImageSignature.preprocess_image(12345)  # type: ignore[arg-type]
@@ -205,6 +237,24 @@ def test_preprocess_bytes_path_converts_to_gray(tmp_path):
     assert arr.ndim == 2
 
 
+def test_preprocess_mpo_uses_first_frame(tmp_path):
+    """Stereoscopic MPO input is decoded from its first frame."""
+    from PIL import Image
+
+    path = tmp_path / "stereo.mpo"
+    first = Image.new("RGB", (12, 12), (255, 0, 0))
+    second = Image.new("RGB", (12, 12), (0, 255, 0))
+    first.save(path, format="MPO", save_all=True, append_images=[second])
+
+    for arr in (
+        ImageSignature.preprocess_image(str(path)),
+        ImageSignature.preprocess_image(path.read_bytes(), bytestream=True),
+    ):
+        assert arr.shape == (12, 12)
+        # red luminance is ~0.21; the green second frame would be ~0.72
+        assert arr.mean() < 0.4
+
+
 def test_preprocess_bytestream_requires_bytes():
     gis = ImageSignature()
     with pytest.raises(TypeError, match=r"\Abytestream=True requires raw image bytes\Z"):
@@ -224,6 +274,14 @@ def test_preprocess_svg_stream():
     gis = ImageSignature()
     svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>'
     sig = gis.generate_signature(svg, bytestream=True)
+    assert sig.shape == (648,)
+
+
+def test_preprocess_svg_memoryview_stream():
+    pytest.importorskip("cairosvg", reason="cairosvg not installed (install the 'extra' extra)")
+    gis = ImageSignature()
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="red"/></svg>'
+    sig = gis.generate_signature(memoryview(svg), bytestream=True)
     assert sig.shape == (648,)
 
 

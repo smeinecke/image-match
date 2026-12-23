@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 from skimage.color import rgb2gray
 from skimage.io import imread
+from skimage.util import img_as_float
 
 try:
     from cairosvg import svg2png
@@ -14,7 +15,7 @@ except ImportError:
     svg2png = None
 
 # accepted inputs anywhere an image can be loaded from
-type ImageInput = str | os.PathLike[str] | bytes | np.ndarray
+type ImageInput = str | os.PathLike[str] | bytes | bytearray | memoryview | np.ndarray
 
 
 class CorruptImageError(RuntimeError):
@@ -238,14 +239,15 @@ class ImageSignature:
         if bytestream:
             if not isinstance(image_or_path, (bytes, bytearray, memoryview)):
                 raise TypeError("bytestream=True requires raw image bytes")
+            stream = bytes(image_or_path)
             try:
-                img = Image.open(BytesIO(image_or_path))
+                img = Image.open(BytesIO(stream))
             except OSError:
                 # could be an svg, attempt to convert
                 if svg2png is None:
                     raise CorruptImageError()
                 try:
-                    png = svg2png(bytestring=image_or_path)
+                    png = svg2png(bytestring=stream)
                     img = Image.open(BytesIO(png)) if png else None
                 except Exception:
                     # cairosvg raises defusedxml exceptions, ParseError,
@@ -274,11 +276,13 @@ class ImageSignature:
 
         # runtime dispatch for untyped callers; statically already narrowed
         if isinstance(image_or_path, np.ndarray):  # pyright: ignore[reportUnnecessaryIsInstance]
-            try:
-                return rgb2gray(image_or_path)
-            except ValueError:
-                # image already converted to grayscale
-                return image_or_path
+            if image_or_path.ndim == 2:
+                return img_as_float(image_or_path)
+            if image_or_path.ndim == 3 and image_or_path.shape[-1] == 1:
+                return img_as_float(image_or_path[..., 0])
+            if image_or_path.ndim == 3 and image_or_path.shape[-1] == 4:
+                return rgb2gray(image_or_path[..., :3])
+            return rgb2gray(image_or_path)
 
         raise TypeError("Path or image required.")
 
