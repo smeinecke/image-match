@@ -187,6 +187,10 @@ class SignatureDatabaseBase:
             raise TypeError("N should be an integer")
         if type(n_grid) is not int:
             raise TypeError("n_grid should be an integer")
+        if k < 1:
+            raise ValueError(f"k should be > 0 (got {k!r})")
+        if N < 1:
+            raise ValueError(f"N should be > 0 (got {N!r})")
 
         self.k = k
         self.N = N
@@ -196,7 +200,7 @@ class SignatureDatabaseBase:
         if not isinstance(distance_cutoff, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("distance_cutoff should be a float")
         if distance_cutoff < 0.0:
-            raise ValueError(f"distance_cutoff should be > 0 (got {distance_cutoff!r})")
+            raise ValueError(f"distance_cutoff should be >= 0 (got {distance_cutoff!r})")
 
         self.distance_cutoff = float(distance_cutoff)
 

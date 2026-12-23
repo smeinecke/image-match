@@ -117,8 +117,12 @@ def test_base_init_validation():
         SignatureDatabaseBase(n_grid=None)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=r"\Adistance_cutoff should be a float\Z"):
         SignatureDatabaseBase(distance_cutoff="hi")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match=r"\Adistance_cutoff should be > 0 \(got -1\)\Z"):
+    with pytest.raises(ValueError, match=r"\Adistance_cutoff should be >= 0 \(got -1\)\Z"):
         SignatureDatabaseBase(distance_cutoff=-1)
+    with pytest.raises(ValueError, match=r"\Ak should be > 0 \(got 0\)\Z"):
+        SignatureDatabaseBase(k=0)
+    with pytest.raises(ValueError, match=r"\AN should be > 0 \(got -1\)\Z"):
+        SignatureDatabaseBase(N=-1)
     # boundary: zero cutoff is valid (only negative is rejected)
     SignatureDatabaseBase(distance_cutoff=0.0)
 
