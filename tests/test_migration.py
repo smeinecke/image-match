@@ -167,13 +167,52 @@ def test_migrate_os2_to_os3_knn(os_backend, os3_backend, requires_download):
 def test_migrate_rejects_plain_existing_target(os_backend):
     """An existing non-kNN target is rejected before documents can be appended."""
     wait_until_ready(os_backend.client, "opensearch")
+    src = random_index_name("test_mig_plain_src")
     dst = random_index_name("test_mig_plain_dst")
+    os_backend.client.indices.create(index=src, body=MAPPINGS)
     os_backend.client.indices.create(index=dst)
     try:
         with pytest.raises(ValueError, match="knn_vector"):
-            migrate_tool.migrate_index(os_backend.client, os_backend.client, "unused-source", dst, dimension=DIMENSION)
+            migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION)
     finally:
+        _teardown(os_backend.client, src, os_backend.exc)
         _teardown(os_backend.client, dst, os_backend.exc)
+
+
+def test_migrate_rejects_multi_index_source_alias(os_backend):
+    """A multi-index source alias cannot be migrated as if it were one index."""
+    wait_until_ready(os_backend.client, "opensearch")
+    src_a = random_index_name("test_mig_alias_src_a")
+    src_b = random_index_name("test_mig_alias_src_b")
+    alias = random_index_name("test_mig_multi_alias")
+    dst = random_index_name("test_mig_multi_dst")
+    os_backend.client.indices.create(index=src_a, body=MAPPINGS)
+    os_backend.client.indices.create(index=src_b, body=MAPPINGS)
+    os_backend.client.indices.put_alias(index=f"{src_a},{src_b}", name=alias)
+    try:
+        with pytest.raises(ValueError, match="exactly one"):
+            migrate_tool.migrate_index(os_backend.client, os_backend.client, alias, dst, dimension=DIMENSION)
+        assert not os_backend.client.indices.exists(index=dst)
+    finally:
+        _teardown(os_backend.client, src_a, os_backend.exc)
+        _teardown(os_backend.client, src_b, os_backend.exc)
+        _teardown(os_backend.client, dst, os_backend.exc)
+
+
+def test_migrate_rejects_alias_to_same_physical_index(os_backend):
+    """A target alias for the source index must not bypass same-index protection."""
+    wait_until_ready(os_backend.client, "opensearch")
+    from image_match.opensearch_knn_driver import knn_index_body
+
+    src = random_index_name("test_mig_alias_src")
+    alias = random_index_name("test_mig_alias_dst")
+    os_backend.client.indices.create(index=src, body=knn_index_body(DIMENSION))
+    os_backend.client.indices.put_alias(index=src, name=alias)
+    try:
+        with pytest.raises(ValueError, match="same index"):
+            migrate_tool.migrate_index(os_backend.client, os_backend.client, src, alias, dimension=DIMENSION)
+    finally:
+        _teardown(os_backend.client, src, os_backend.exc)
 
 
 def test_migrate_nmslib_rejected_on_os3(os_backend, os3_backend, requires_download):
@@ -212,6 +251,68 @@ def test_migrate_rerun_is_idempotent(os_backend, requires_download):
         _teardown(os_backend.client, dst, os_backend.exc)
 
 
+def test_verify_migration_detects_incomplete_target_document(os_backend, requires_download):
+    """Destructive-cleanup verification must compare document content, not only id/signature shape."""
+    wait_until_ready(os_backend.client, "opensearch")
+    from image_match.opensearch_knn_driver import knn_index_body
+
+    src = random_index_name("test_mig_verify_src")
+    dst = random_index_name("test_mig_verify_dst")
+    os_backend.client.indices.create(index=src, body=MAPPINGS)
+    os_backend.client.indices.create(index=dst, body=knn_index_body(DIMENSION))
+    try:
+        driver = os_backend.driver(os_backend.client, index=src)
+        driver.add_image("test1.jpg", metadata={"tenant_id": "foo"}, refresh_after=True)
+        hit = os_backend.client.search(index=src, body={"query": {"match_all": {}}})["hits"]["hits"][0]
+
+        # Same id and valid signature, but not the complete source document.
+        os_backend.client.index(
+            index=dst,
+            id=hit["_id"],
+            body={"signature": hit["_source"]["signature"], "path": "test1.jpg"},
+            refresh=True,
+        )
+
+        report = migrate_tool.verify_migration(os_backend.client, os_backend.client, src, dst, DIMENSION)
+        assert report["bad"] == 1
+    finally:
+        _teardown(os_backend.client, src, os_backend.exc)
+        _teardown(os_backend.client, dst, os_backend.exc)
+
+
+def test_migrate_skip_existing_reindexes_mismatched_target_document(os_backend, requires_download):
+    """Resume mode must skip only intact migrated documents, not unrelated id collisions."""
+    wait_until_ready(os_backend.client, "opensearch")
+    from image_match.opensearch_knn_driver import knn_index_body
+
+    src = random_index_name("test_mig_collision_src")
+    dst = random_index_name("test_mig_collision_dst")
+    os_backend.client.indices.create(index=src, body=MAPPINGS)
+    os_backend.client.indices.create(index=dst, body=knn_index_body(DIMENSION))
+    try:
+        driver = os_backend.driver(os_backend.client, index=src)
+        driver.add_image("test1.jpg", metadata={"tenant_id": "foo"}, refresh_after=True)
+        hit = os_backend.client.search(index=src, body={"query": {"match_all": {}}})["hits"]["hits"][0]
+
+        # Same id and valid signature, but missing words/metadata. Resume mode
+        # must overwrite this with the complete source document.
+        os_backend.client.index(
+            index=dst,
+            id=hit["_id"],
+            body={"signature": hit["_source"]["signature"], "path": "test1.jpg"},
+            refresh=True,
+        )
+
+        stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION, skip_existing=True)
+        assert stats == {"scanned": 1, "indexed": 1, "skipped": 0, "invalid": 0, "already_existing": 0}
+
+        target_doc = os_backend.client.get(index=dst, id=hit["_id"])["_source"]
+        assert target_doc == hit["_source"]
+    finally:
+        _teardown(os_backend.client, src, os_backend.exc)
+        _teardown(os_backend.client, dst, os_backend.exc)
+
+
 def test_migrate_skip_existing_and_cli_delete_source(os_backend, requires_download):
     """Resume mode skips migrated ids; the CLI deletes the source only after verification."""
     wait_until_ready(os_backend.client, "opensearch")
@@ -227,7 +328,7 @@ def test_migrate_skip_existing_and_cli_delete_source(os_backend, requires_downlo
         driver.add_image("test2.jpg", refresh_after=True)
 
         stats = migrate_tool.migrate_index(os_backend.client, os_backend.client, src, dst, dimension=DIMENSION, skip_existing=True)
-        assert stats == {"scanned": 2, "indexed": 1, "skipped": 1}
+        assert stats == {"scanned": 2, "indexed": 1, "skipped": 1, "invalid": 0, "already_existing": 1}
 
         env_var, default_url = OPENSEARCH_URLS["opensearch"]
         url = os.environ.get(env_var, default_url)
@@ -292,11 +393,14 @@ def test_migrate_rejects_existing_faiss_cosinesimil_target_on_os3(os_backend, os
     from image_match.opensearch_knn_driver import knn_index_body
 
     dst = random_index_name("test_mig_os3_existing")
+    src = random_index_name("test_mig_os3_plain_src")
+    os_backend.client.indices.create(index=src, body=MAPPINGS)
     os3_backend.client.indices.create(index=dst, body=knn_index_body(DIMENSION, engine="faiss", space_type="cosinesimil"))
     try:
         with pytest.raises(ValueError, match="cosinesimil"):
-            migrate_tool.migrate_index(os_backend.client, os3_backend.client, "unused-source", dst, dimension=DIMENSION)
+            migrate_tool.migrate_index(os_backend.client, os3_backend.client, src, dst, dimension=DIMENSION)
     finally:
+        _teardown(os_backend.client, src, os_backend.exc)
         _teardown(os3_backend.client, dst, os3_backend.exc)
 
 
@@ -323,7 +427,7 @@ def test_migrate_custom_engine_space_and_data_type(backend_name, requires_downlo
                 data_type=data_type,
                 batch_size=1,
             )
-            assert stats == {"scanned": 2, "indexed": 2, "skipped": 0}
+            assert stats == {"scanned": 2, "indexed": 2, "skipped": 0, "invalid": 0, "already_existing": 0}
 
             mapping = backend.client.indices.get_mapping(index=dst)
             signature_mapping = mapping[dst]["mappings"]["properties"]["signature"]
@@ -357,7 +461,7 @@ def test_migrate_custom_signature_dimension(backend_name, requires_download):
         driver.add_image("test1.jpg", refresh_after=True)
 
         stats = migrate_tool.migrate_index(backend.client, backend.client, src, dst, dimension=dimension)
-        assert stats == {"scanned": 1, "indexed": 1, "skipped": 0}
+        assert stats == {"scanned": 1, "indexed": 1, "skipped": 0, "invalid": 0, "already_existing": 0}
 
         mapping = backend.client.indices.get_mapping(index=dst)
         assert mapping[dst]["mappings"]["properties"]["signature"]["dimension"] == dimension

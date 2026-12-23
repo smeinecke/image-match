@@ -28,6 +28,7 @@ import importlib
 import sys
 import time
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 
 if TYPE_CHECKING:
     from opensearchpy import OpenSearch
@@ -65,15 +66,35 @@ def make_client(url: str, server_type: str, timeout: int = 30) -> Any:
         from elasticsearch import Elasticsearch
     except ImportError as e:
         raise SystemExit("elasticsearch is required: pip install image-match2[elasticsearch]") from e
-    try:
-        return Elasticsearch(url, request_timeout=timeout, retry_on_timeout=True, max_retries=3)
-    except TypeError:  # elasticsearch-py 7.x uses 'timeout'
-        return Elasticsearch(url, timeout=timeout, retry_on_timeout=True, max_retries=3)
+    # The pinned elasticsearch-py 7.x transport uses 'timeout'. It accepts
+    # unknown kwargs silently, so probing for TypeError cannot detect the
+    # newer 'request_timeout' spelling.
+    return Elasticsearch(url, timeout=timeout, retry_on_timeout=True, max_retries=3)
+
+
+def _redact_url(url: str) -> str:
+    """Redact embedded userinfo before writing a URL to migration logs."""
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    host_port = parts.netloc.rsplit("@", 1)[1]
+    return urlunsplit(parts._replace(netloc=f"***:***@{host_port}"))
+
+
+def _strict_json_equal(left: Any, right: Any) -> bool:
+    """Compare decoded JSON values without Python numeric/boolean type coercion."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_strict_json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_strict_json_equal(a, b) for a, b in zip(left, right))
+    return bool(left == right)
 
 
 def _helpers_for(client: Any) -> tuple[Any, Any]:
     """Pick (scan, bulk) helpers matching the client's library."""
-    if type(client).__module__.startswith("opensearchpy"):
+    if any(cls.__module__.startswith("opensearchpy") for cls in type(client).__mro__):
         from opensearchpy.helpers import bulk, scan
     else:
         from elasticsearch.helpers import bulk, scan
@@ -159,6 +180,59 @@ def _reject_incompatible_faiss_cosine(server_type: str, major: int | None, engin
         )
 
 
+def _concrete_index_names(client: Any, index: str) -> set[str]:
+    """Resolve an index or alias to its concrete backing index names."""
+    if not client.indices.exists(index=index):
+        return set()
+    return set(client.indices.get(index=index).keys())
+
+
+def _same_cluster_clients(source_client: Any, target_client: Any) -> bool:
+    """Return whether two clients are the same object or cluster UUID."""
+    if source_client is target_client:
+        return True
+
+    def cluster_uuid(client: Any) -> str | None:
+        value = client.info().get("cluster_uuid")
+        return value if isinstance(value, str) and value else None
+
+    source_uuid = cluster_uuid(source_client)
+    return source_uuid is not None and source_uuid == cluster_uuid(target_client)
+
+
+def _same_physical_index(
+    source_client: Any,
+    target_client: Any,
+    source_index: str,
+    target_index: str,
+    source_concrete: set[str] | None = None,
+    target_concrete: set[str] | None = None,
+) -> bool:
+    """Best-effort detection of a migration whose source and target are identical.
+
+    Index names alone are insufficient for the destructive --delete-source
+    path: either name may be an alias. When both clients refer to the same
+    cluster, resolve both names to their concrete backing indexes and reject
+    any overlap.
+    """
+    if not _same_cluster_clients(source_client, target_client):
+        return False
+    if source_index == target_index:
+        return True
+
+    if source_concrete is None:
+        source_concrete = _concrete_index_names(source_client, source_index)
+    if target_concrete is None:
+        target_concrete = _concrete_index_names(target_client, target_index)
+    return bool(source_concrete & target_concrete)
+
+
+def _require_single_index_name(index: str, role: str) -> None:
+    """Reject index expressions that can expand to multiple concrete indexes."""
+    if not index or any(char in index for char in "*?,"):
+        raise ValueError(f"{role} index must be a single concrete index or alias, not an index pattern")
+
+
 def migrate_index(
     source_client: Any,
     target_client: OpenSearch,
@@ -194,16 +268,46 @@ def migrate_index(
             nearly free.
 
     Returns:
-        a stats dict {scanned, indexed, skipped}
+        a stats dict {scanned, indexed, skipped, invalid, already_existing};
+        skipped is the total of invalid and already_existing documents
 
     """
     from image_match.opensearch_knn_driver import knn_index_body
 
+    _require_single_index_name(source_index, "source")
+    _require_single_index_name(target_index, "target")
+    if dimension < 1:
+        raise ValueError(f"dimension must be a positive integer (got {dimension!r})")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be a positive integer (got {batch_size!r})")
+    if slices < 1:
+        raise ValueError(f"slices must be a positive integer (got {slices!r})")
+
     scan, _ = _helpers_for(source_client)
     _, target_bulk = _helpers_for(target_client)
 
+    same_cluster = _same_cluster_clients(source_client, target_client)
+    if same_cluster and source_index == target_index:
+        raise ValueError("source and target refer to the same index; choose a distinct target index")
+
+    source_concrete = _concrete_index_names(source_client, source_index)
+    target_concrete = _concrete_index_names(target_client, target_index)
+    if len(source_concrete) != 1:
+        raise ValueError("source index must resolve to exactly one concrete index or single-index alias")
+    if len(target_concrete) > 1:
+        raise ValueError("target index must resolve to at most one concrete index or single-index alias")
+    if _same_physical_index(
+        source_client,
+        target_client,
+        source_index,
+        target_index,
+        source_concrete=source_concrete,
+        target_concrete=target_concrete,
+    ):
+        raise ValueError("source and target refer to the same index; choose a distinct target index")
+
     target_type, target_major = detect_server(target_client)
-    if target_client.indices.exists(index=target_index):
+    if target_concrete:
         signature_mapping = _validate_existing_knn_mapping(target_client, target_index, dimension)
         _reject_incompatible_faiss_cosine(target_type, target_major, *_engine_space(signature_mapping))
         print(f"target index '{target_index}' already exists — appending into it")
@@ -214,7 +318,7 @@ def migrate_index(
         target_client.indices.create(index=target_index, body=knn_index_body(dimension, engine, space_type, data_type))
 
     def _migrate_slice(slice_id: int | None) -> dict[str, int]:
-        stats = {"scanned": 0, "indexed": 0, "skipped": 0}
+        stats = {"scanned": 0, "indexed": 0, "skipped": 0, "invalid": 0, "already_existing": 0}
         actions: list[dict[str, Any]] = []
 
         def flush() -> None:
@@ -223,13 +327,21 @@ def migrate_index(
             batch = actions
             if skip_existing:
                 # mget doc entries may carry an "error" instead of "found"
-                # when a shard is briefly unavailable — treat those as missing
+                # when a shard is briefly unavailable - treat those as missing
                 # so the doc is re-bulked (idempotent upsert).
-                existing = {
-                    d["_id"] for d in _resilient_call(target_client.mget, index=target_index, body={"ids": [a["_id"] for a in batch]})["docs"] if d.get("found")
+                existing_sources = {
+                    d["_id"]: d.get("_source")
+                    for d in _resilient_call(target_client.mget, index=target_index, body={"ids": [a["_id"] for a in batch]})["docs"]
+                    if d.get("found")
                 }
-                stats["skipped"] += len(existing)
-                batch = [a for a in batch if a["_id"] not in existing]
+                # An id collision in a pre-existing target is not proof that the
+                # document was migrated intact. Reindex it unless the content is
+                # exactly the source document; otherwise resume mode could
+                # preserve incomplete or unrelated data forever.
+                intact = {a["_id"] for a in batch if _strict_json_equal(a["_source"], existing_sources.get(a["_id"]))}
+                stats["skipped"] += len(intact)
+                stats["already_existing"] += len(intact)
+                batch = [a for a in batch if a["_id"] not in intact]
             if batch:
                 ok, _ = _resilient_bulk(target_bulk, target_client, batch)
                 stats["indexed"] += ok
@@ -245,6 +357,7 @@ def migrate_index(
             sig = doc.get("signature")
             if not isinstance(sig, list) or len(sig) != dimension:
                 stats["skipped"] += 1
+                stats["invalid"] += 1
                 continue
             actions.append({"_index": target_index, "_id": hit["_id"], "_source": doc})
             if len(actions) >= batch_size:
@@ -257,7 +370,7 @@ def migrate_index(
     else:
         from concurrent.futures import ThreadPoolExecutor
 
-        stats = {"scanned": 0, "indexed": 0, "skipped": 0}
+        stats = {"scanned": 0, "indexed": 0, "skipped": 0, "invalid": 0, "already_existing": 0}
         with ThreadPoolExecutor(max_workers=slices) as pool:
             for slice_stats in pool.map(_migrate_slice, range(slices)):
                 for key in stats:
@@ -267,12 +380,73 @@ def migrate_index(
     return stats
 
 
+def _delete_index_resolving_alias(client: Any, index: str) -> str:
+    """Delete a single concrete index or single-index alias and return its name."""
+    concrete = _concrete_index_names(client, index)
+    if len(concrete) != 1:
+        raise ValueError("source index no longer resolves to exactly one concrete index; refusing deletion")
+    concrete_index = next(iter(concrete))
+    client.indices.delete(index=concrete_index)
+    return concrete_index
+
+
+def verify_migration(
+    source_client: Any,
+    target_client: Any,
+    source_index: str,
+    target_index: str,
+    dimension: int,
+    batch_size: int = 1000,
+) -> dict[str, int]:
+    """Verify that every valid source document id exists intact in the target.
+
+    This is deliberately more thorough than verify_index: it is used before
+    destructive source cleanup and trades a second scan for per-id completeness.
+    """
+    scan, _ = _helpers_for(source_client)
+    report = {"valid": 0, "invalid": 0, "missing": 0, "bad": 0}
+    pending: dict[Any, dict[str, Any]] = {}
+
+    def flush() -> None:
+        if not pending:
+            return
+        response = _resilient_call(target_client.mget, index=target_index, body={"ids": list(pending)})
+        for doc in response["docs"]:
+            if not doc.get("found"):
+                report["missing"] += 1
+                continue
+            if not _strict_json_equal(doc.get("_source"), pending.get(doc.get("_id"))):
+                report["bad"] += 1
+        pending.clear()
+
+    for hit in scan(
+        source_client,
+        index=source_index,
+        query={"query": {"match_all": {}}},
+        _source=True,
+        preserve_order=False,
+    ):
+        source_doc = hit.get("_source") or {}
+        signature = source_doc.get("signature")
+        if not isinstance(signature, list) or len(signature) != dimension:
+            report["invalid"] += 1
+            continue
+        report["valid"] += 1
+        pending[hit["_id"]] = source_doc
+        if len(pending) >= batch_size:
+            flush()
+    flush()
+    return report
+
+
 def verify_index(client: Any, index: str, dimension: int, sample_size: int = 100) -> bool:
     """Check that every sampled doc in `index` carries a signature of `dimension`."""
     count = client.count(index=index)["count"]
     res = client.search(index=index, body={"size": sample_size, "query": {"match_all": {}}}, _source=["signature"])
     hits = res["hits"]["hits"]
-    bad = [h["_id"] for h in hits if len(h.get("_source", {}).get("signature") or []) != dimension]
+    bad = [
+        h["_id"] for h in hits if not isinstance(h.get("_source", {}).get("signature"), list) or len(h.get("_source", {}).get("signature") or []) != dimension
+    ]
     print(f"verified {index}: {count} docs, sampled {len(hits)}, {len(bad)} with bad/missing signature")
     return not bad
 
@@ -371,7 +545,10 @@ def main(argv: list[str] | None = None) -> int:
 
     src_type, src_major = detect_server(source)
     dst_type, dst_major = detect_server(target)
-    print(f"migrating {args.source_index} @ {args.source_url} ({src_type} {src_major}) -> {args.target_index} @ {args.target_url} ({dst_type} {dst_major})")
+    print(
+        f"migrating {args.source_index} @ {_redact_url(args.source_url)} ({src_type} {src_major}) -> "
+        f"{args.target_index} @ {_redact_url(args.target_url)} ({dst_type} {dst_major})"
+    )
     stats = migrate_index(
         source,
         target,
@@ -387,13 +564,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"done: {stats}")
 
+    accounted = stats["indexed"] + stats.get("invalid", 0) + stats.get("already_existing", 0)
+    if accounted != stats["scanned"]:
+        print(
+            f"migration incomplete: scanned {stats['scanned']} but only indexed {stats['indexed']}, "
+            f"skipped {stats.get('invalid', 0)} invalid and {stats.get('already_existing', 0)} existing documents",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.delete_source and stats.get("invalid", 0):
+        print(
+            f"refusing to delete source: {stats['invalid']} documents could not be migrated",
+            file=sys.stderr,
+        )
+        return 1
+
     if not verify_index(target, args.target_index, args.dimension):
         print("verification FAILED — target index left in place for inspection", file=sys.stderr)
         return 1
 
     if args.delete_source:
-        print(f"deleting source index {args.source_index}")
-        source.indices.delete(index=args.source_index)
+        report = verify_migration(source, target, args.source_index, args.target_index, args.dimension)
+        print(f"destructive-cleanup verification: {report}")
+        if report["invalid"] or report["missing"] or report["bad"]:
+            print("refusing to delete source: target is not a complete migrated copy", file=sys.stderr)
+            return 1
+        deleted_index = _delete_index_resolving_alias(source, args.source_index)
+        print(f"deleting source index {deleted_index}")
 
     return 0
 
