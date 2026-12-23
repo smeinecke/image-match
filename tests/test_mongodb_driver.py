@@ -186,3 +186,16 @@ def test_maximum_matches_skips_common_words(ses):
     # maximum_matches=0 -> every word bucket is over the limit -> no matches
     r = ses.search_image("test1.jpg", maximum_matches=0)
     assert len(r) == 0
+
+
+def test_add_images_bytestream_content_addressed(ses):
+    """Mongo bulk raw bytes use the same serializable content-hash path as search backends."""
+    import hashlib
+
+    with open("test1.jpg", "rb") as f:
+        data = f.read()
+
+    assert ses.add_images([data], bytestream=True) == 1
+    expected = "sha256:" + hashlib.sha256(data).hexdigest()
+    r = ses.search_image(data, bytestream=True)
+    assert any(hit["path"] == expected and hit["dist"] == 0.0 for hit in r)

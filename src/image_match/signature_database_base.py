@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import os
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 from operator import itemgetter
@@ -240,6 +242,7 @@ class SignatureDatabaseBase:
         bytestream: bool = False,
         n_threads: int = 1,
         chunk_size: int | None = None,
+        imgs: list[ImageInput | None] | None = None,
         **kwargs: Any,
     ) -> int:
         """Generate signatures for many images and bulk-insert the records.
@@ -254,11 +257,14 @@ class SignatureDatabaseBase:
             paths (list): paths, URLs, or raw image data
             metadata (Optional): a single dict applied to every record, or a
                 list of dicts/None aligned with paths (default None)
-            bytestream (Optional[boolean]): inputs are raw image bytes (default False)
+            bytestream (Optional[boolean]): inputs or imgs are raw image bytes (default False)
             n_threads (Optional[int]): signature-generation threads (default 1)
             chunk_size (Optional[int]): process and insert in batches of this many
                 images instead of buffering all records in memory (default None =
                 one bulk request)
+            imgs (Optional[list]): optional image inputs aligned with paths. Use
+                this to bulk-insert bytes or arrays under meaningful path identifiers;
+                without it, in-memory inputs receive a content-hash path
             **kwargs: passed to insert_records (e.g. refresh_after — honored on
                 the final chunk only)
 
@@ -268,17 +274,24 @@ class SignatureDatabaseBase:
         """
         paths = list(paths)
         metas = _normalize_metadata(metadata, len(paths))
+        images = _normalize_imgs(imgs, len(paths))
 
         if chunk_size is not None and chunk_size < 1:
             raise ValueError(f"chunk_size must be a positive integer (got {chunk_size})")
 
         if not chunk_size or chunk_size >= len(paths):
-            records = self._make_records(paths, metas, bytestream=bytestream, n_threads=n_threads)
+            records = self._make_records(paths, metas, bytestream=bytestream, n_threads=n_threads, imgs=images)
             return self.insert_records(records, **kwargs)
 
         total = 0
         for start in range(0, len(paths), chunk_size):
-            records = self._make_records(paths[start : start + chunk_size], metas[start : start + chunk_size], bytestream=bytestream, n_threads=n_threads)
+            records = self._make_records(
+                paths[start : start + chunk_size],
+                metas[start : start + chunk_size],
+                bytestream=bytestream,
+                n_threads=n_threads,
+                imgs=images[start : start + chunk_size],
+            )
             chunk_kwargs = dict(kwargs)
             if start + chunk_size < len(paths):
                 chunk_kwargs["refresh_after"] = False  # refresh once, on the last chunk
@@ -286,19 +299,25 @@ class SignatureDatabaseBase:
         return total
 
     def _make_records(
-        self, paths: list[ImageInput], metadata: dict[str, Any] | list[dict[str, Any] | None] | None = None, bytestream: bool = False, n_threads: int = 1
+        self,
+        paths: list[ImageInput],
+        metadata: dict[str, Any] | list[dict[str, Any] | None] | None = None,
+        bytestream: bool = False,
+        n_threads: int = 1,
+        imgs: list[ImageInput | None] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate a record per input, optionally on a thread pool."""
         metas = _normalize_metadata(metadata, len(paths))
+        images = _normalize_imgs(imgs, len(paths))
 
-        def _gen(pair: tuple[ImageInput, dict[str, Any] | None]) -> dict[str, Any]:
-            p, m = pair
-            return make_record(p, self.gis, self.k, self.N, bytestream=bytestream, metadata=m)
+        def _gen(item: tuple[ImageInput, dict[str, Any] | None, ImageInput | None]) -> dict[str, Any]:
+            p, m, image = item
+            return make_record(p, self.gis, self.k, self.N, img=image, bytestream=bytestream, metadata=m)
 
         if n_threads > 1:
             with ThreadPoolExecutor(max_workers=n_threads) as pool:
-                return list(pool.map(_gen, zip(paths, metas)))
-        return [_gen(pair) for pair in zip(paths, metas)]
+                return list(pool.map(_gen, zip(paths, metas, images)))
+        return [_gen(item) for item in zip(paths, metas, images)]
 
     def insert_records(self, records: list[dict[str, Any]], **kwargs: Any) -> int:
         """Bulk-insert records made by make_record/add_images.
@@ -433,6 +452,47 @@ def dedupe_results(result: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(unique, key=itemgetter("dist"))
 
 
+def _normalize_imgs(imgs: list[ImageInput | None] | None, count: int) -> list[ImageInput | None]:
+    """Normalize optional per-path image inputs and validate their length."""
+    if imgs is None:
+        return [None] * count
+    images = list(imgs)
+    if len(images) != count:
+        raise ValueError(f"imgs list length ({len(images)}) must match paths length ({count})")
+    return images
+
+
+def _text_path(path: ImageInput) -> Any:
+    """Convert filesystem path-like identifiers to JSON-serializable text."""
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if isinstance(path, (bytes, bytearray, memoryview)):
+        return os.fsdecode(bytes(path))
+    return path
+
+
+def _content_addressed_path(image: ImageInput) -> str:
+    """Build a stable compact identifier for an in-memory image input."""
+    digest = hashlib.sha256()
+    if isinstance(image, np.ndarray):
+        array = np.ascontiguousarray(image)
+        digest.update(array.dtype.str.encode())
+        digest.update(repr(array.shape).encode())
+        digest.update(memoryview(array))
+    elif isinstance(image, (bytes, bytearray, memoryview)):
+        digest.update(bytes(image))
+    else:
+        raise TypeError("in-memory image input must be bytes-like or a numpy array")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _record_path(path: ImageInput, img: ImageInput | None, bytestream: bool) -> Any:
+    """Choose a backend-serializable path value for a record."""
+    if img is None and (bytestream or isinstance(path, np.ndarray)):
+        return _content_addressed_path(path)
+    return _text_path(path)
+
+
 def make_record(
     path: ImageInput, gis: ImageSignature, k: int, N: int, img: ImageInput | None = None, bytestream: bool = False, metadata: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -445,7 +505,9 @@ def make_record(
 
     Args:
         path (string): path or image data. If bytestream=False, then path is assumed to be
-            a URL or filesystem path. Otherwise, it's assumed to be raw image data
+            a URL or filesystem path. Otherwise, it's assumed to be raw image data.
+            Raw bytes and ndarray inputs without img are stored under a stable
+            sha256 content-hash path because they have no persistent identifier
         gis (ImageSignature): an instance of ImageSignature for generating the
             signature
         k (int): width of words for encoding
@@ -489,7 +551,7 @@ def make_record(
          }
 
     """
-    record: dict[str, Any] = {"path": path}
+    record: dict[str, Any] = {"path": _record_path(path, img, bytestream)}
 
     signature = gis.generate_signature(img if img is not None else path, bytestream=bytestream)
 

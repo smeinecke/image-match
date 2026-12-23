@@ -1608,3 +1608,54 @@ def test_search_image_n_threads_default_sequential():
     d.search_single_record = spy
     d.search_image("test.jpg", all_orientations=True)
     assert len(seen_threads) == 1
+
+
+def test_make_record_normalizes_pathlike_and_bytes_paths():
+    """Filesystem input identifiers must be JSON-serializable strings."""
+    from pathlib import Path
+
+    from image_match.goldberg import ImageSignature
+
+    gis = ImageSignature()
+    assert make_record(Path("test.jpg"), gis, k=16, N=63)["path"] == "test.jpg"
+    assert make_record(b"test.jpg", gis, k=16, N=63)["path"] == "test.jpg"
+
+
+def test_make_record_content_addresses_in_memory_inputs():
+    """Raw bytes and ndarrays get stable content-hash identifiers when no alias exists."""
+    import hashlib
+
+    import numpy as np
+
+    from image_match.goldberg import ImageSignature
+
+    gis = ImageSignature()
+    with open("test.jpg", "rb") as f:
+        data = f.read()
+
+    rec = make_record(data, gis, k=16, N=63, bytestream=True)
+    assert rec["path"] == "sha256:" + hashlib.sha256(data).hexdigest()
+    assert make_record(memoryview(data), gis, k=16, N=63, bytestream=True)["path"] == rec["path"]
+
+    arr = ImageSignature.preprocess_image("test.jpg")
+    arr_rec = make_record(arr, gis, k=16, N=63)
+    assert arr_rec["path"].startswith("sha256:")
+    assert make_record(arr.copy(), gis, k=16, N=63)["path"] == arr_rec["path"]
+    assert make_record(np.zeros_like(arr), gis, k=16, N=63)["path"] != arr_rec["path"]
+
+
+def test_add_images_imgs_aliases_and_chunk_alignment():
+    """Aligned imgs supply the image bytes while paths remain meaningful identifiers."""
+    d = _StubDriver()
+    with open("test.jpg", "rb") as f:
+        data1 = f.read()
+    with open("test_diff.jpg", "rb") as f:
+        data2 = f.read()
+
+    n = d.add_images(["first", "second"], imgs=[data1, data2], bytestream=True, chunk_size=1)
+    assert n == 2
+    assert [r["path"] for r in d.inserted] == ["first", "second"]
+    assert d.inserted[0]["signature"] != d.inserted[1]["signature"]
+
+    with pytest.raises(ValueError, match="imgs list"):
+        d.add_images(["first"], imgs=[data1, data2], bytestream=True)

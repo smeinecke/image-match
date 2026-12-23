@@ -270,6 +270,16 @@ them to the backend in a single bulk request — much faster than calling
                    refresh_after=True)
 
 ``metadata`` can also be a list aligned with ``paths`` for per-image values.
+Raw image bytes and arrays can be passed directly as inputs; because there is
+no filesystem path or URL to store, their record path is a stable
+``sha256:...`` content hash. To keep meaningful identifiers, pass aligned
+image inputs with ``imgs`` instead:
+
+.. code-block:: python
+
+    payloads = [open(name, "rb").read() for name in names]
+    ses.add_images(names, imgs=payloads, bytestream=True)
+
 Signature generation is the expensive part; ``n_threads`` parallelizes it
 (threads help most for URL/bytes inputs, since decoding partially releases
 the GIL):

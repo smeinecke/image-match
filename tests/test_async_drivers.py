@@ -137,3 +137,14 @@ async def test_lookup_with_cutoff(ases):
     ases.distance_cutoff = 0.01
     r = await ases.search_image("test1.jpg")
     assert len(r) == 0
+
+
+async def test_add_images_bytestream_with_aliases(ases):
+    """The async bulk API keeps raw bytes aligned with explicit identifiers."""
+    with open("test1.jpg", "rb") as f:
+        data = f.read()
+
+    n = await ases.add_images(["async-bytes-alias"], imgs=[data], bytestream=True, refresh_after=True)
+    assert n == 1
+    r = await ases.search_image(data, bytestream=True)
+    assert any(hit["path"] == "async-bytes-alias" and hit["dist"] == 0.0 for hit in r)

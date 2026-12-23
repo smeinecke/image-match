@@ -262,3 +262,29 @@ def test_nonexistent_index_propagates(backend, requires_download):
     driver = backend.driver(backend.client, index=random_index_name("no_such_index"))
     with pytest.raises(backend.exc.NotFoundError):
         driver.search_image("test1.jpg")
+
+
+def test_add_images_bytestream_inputs_and_aliases(ses):
+    """Bulk raw bytes are searchable both without and with explicit identifiers."""
+    import hashlib
+
+    with open("test1.jpg", "rb") as f:
+        data1 = f.read()
+    with open("test2.jpg", "rb") as f:
+        data2 = f.read()
+
+    assert ses.add_images([data1, data2], bytestream=True, refresh_after=True) == 2
+    expected = "sha256:" + hashlib.sha256(data1).hexdigest()
+    r = ses.search_image(data1, bytestream=True)
+    assert any(hit["path"] == expected and hit["dist"] == 0.0 for hit in r)
+
+    assert ses.add_images(["bulk-bytes-alias"], imgs=[data1], bytestream=True, refresh_after=True) == 1
+    r = ses.search_image(data1, bytestream=True)
+    assert any(hit["path"] == "bulk-bytes-alias" and hit["dist"] == 0.0 for hit in r)
+
+    from image_match.goldberg import ImageSignature
+
+    arr = ImageSignature.preprocess_image("test1.jpg")
+    assert ses.add_images([arr], refresh_after=True) == 1
+    r = ses.search_image(arr)
+    assert any(hit["path"].startswith("sha256:") and hit["dist"] == 0.0 for hit in r)

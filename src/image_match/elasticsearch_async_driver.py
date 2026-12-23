@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, override
 
 from .elasticsearch_driver import SearchClient, build_word_query, duplicate_ids, exact_path_ids, format_hits, helpers_module
-from .signature_database_base import ImageInput, PreFilter, SignatureDatabaseBase, _normalize_metadata, dedupe_results, make_record
+from .signature_database_base import ImageInput, PreFilter, SignatureDatabaseBase, _normalize_imgs, _normalize_metadata, dedupe_results, make_record
 
 
 class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
@@ -148,6 +148,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
         bytestream: bool = False,
         n_threads: int = 1,
         chunk_size: int | None = None,
+        imgs: list[ImageInput | None] | None = None,
         **kwargs: Any,
     ) -> int:
         """Generate signatures for many images and bulk-insert the records.
@@ -159,11 +160,14 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
             paths (list): paths, URLs, or raw image data
             metadata (Optional): a single dict applied to every record, or a
                 list of dicts/None aligned with paths (default None)
-            bytestream (Optional[boolean]): inputs are raw image bytes (default False)
+            bytestream (Optional[boolean]): inputs or imgs are raw image bytes (default False)
             n_threads (Optional[int]): signature-generation threads (default 1)
             chunk_size (Optional[int]): process and insert in batches of this many
                 images instead of buffering all records in memory (default None =
                 one bulk request)
+            imgs (Optional[list]): optional image inputs aligned with paths. Use
+                this to bulk-insert bytes or arrays under meaningful path identifiers;
+                without it, in-memory inputs receive a content-hash path
             **kwargs: passed to insert_records (e.g. refresh_after — honored on
                 the final chunk only)
 
@@ -173,17 +177,25 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
         """
         paths = list(paths)
         metas = _normalize_metadata(metadata, len(paths))
+        images = _normalize_imgs(imgs, len(paths))
 
         if chunk_size is not None and chunk_size < 1:
             raise ValueError(f"chunk_size must be a positive integer (got {chunk_size})")
 
         if not chunk_size or chunk_size >= len(paths):
-            records = await asyncio.to_thread(self._make_records, paths, metas, bytestream, n_threads)
+            records = await asyncio.to_thread(self._make_records, paths, metas, bytestream, n_threads, images)
             return await self.insert_records(records, **kwargs)
 
         total = 0
         for start in range(0, len(paths), chunk_size):
-            records = await asyncio.to_thread(self._make_records, paths[start : start + chunk_size], metas[start : start + chunk_size], bytestream, n_threads)
+            records = await asyncio.to_thread(
+                self._make_records,
+                paths[start : start + chunk_size],
+                metas[start : start + chunk_size],
+                bytestream,
+                n_threads,
+                images[start : start + chunk_size],
+            )
             chunk_kwargs = dict(kwargs)
             if start + chunk_size < len(paths):
                 chunk_kwargs["refresh_after"] = False  # refresh once, on the last chunk
