@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from io import BytesIO
+from typing import Any, cast
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import numpy as np
 from PIL import Image
-from skimage.color import rgb2gray
+from skimage.color import rgb2gray, rgba2rgb
 from skimage.io import imread
 from skimage.util import img_as_float
+from tifffile import EXTRASAMPLE
 
 try:
     from cairosvg import svg2png
@@ -20,6 +26,351 @@ type ImageInput = str | os.PathLike[str] | bytes | bytearray | memoryview | np.n
 
 class CorruptImageError(RuntimeError):
     """Raised when image data cannot be decoded."""
+
+
+class _NonFiniteImageError(ValueError):
+    """Internal marker for validation failures that are not decode failures."""
+
+
+def _require_finite_image(image: np.ndarray) -> np.ndarray:
+    """Reject non-finite pixels before they can corrupt numeric signatures."""
+    if not np.all(np.isfinite(image)):
+        raise _NonFiniteImageError("image array must contain only finite values")
+    return image
+
+
+def _cmyk_to_rgb(image: np.ndarray) -> np.ndarray:
+    """Convert CMYK channel values to RGB using the standard ink model."""
+    array = np.asarray(image)
+    if array.dtype == np.uint8:
+        # Match Pillow's rounded integer conversion exactly for the common
+        # eight-bit case.
+        cmyk = array[..., :4].astype(np.uint16)
+        rgb = ((255 - cmyk[..., :3]) * (255 - cmyk[..., 3:4]) + 127) // 255
+        return np.ascontiguousarray(rgb.astype(np.uint8))
+    cmyk = img_as_float(array[..., :4])
+    return np.ascontiguousarray((1.0 - cmyk[..., :3]) * (1.0 - cmyk[..., 3:4]))
+
+
+def _scale_packed_integer_samples(image: np.ndarray, bitspersample: Any) -> np.ndarray:
+    """Scale packed integer samples by their TIFF bit depth.
+
+    tifffile unpacks sub-byte samples into wider integer dtypes without
+    stretching them to the storage dtype range. Convert only those packed
+    samples to floats; full-depth integer samples keep their exact dtype paths.
+    """
+    array = np.asarray(image)
+    if not np.issubdtype(array.dtype, np.integer) or bitspersample is None:
+        return array
+    if isinstance(bitspersample, (tuple, list)):
+        if len(set(bitspersample)) != 1:
+            return array
+        bitspersample = bitspersample[0]
+    bits = int(bitspersample)
+    dtype_bits = array.dtype.itemsize * 8
+    if bits < 1 or bits >= dtype_bits:
+        return array
+
+    values = array.astype(np.float64)
+    if np.issubdtype(array.dtype, np.unsignedinteger):
+        return values / float((1 << bits) - 1)
+
+    positive_max = float((1 << (bits - 1)) - 1) if bits > 1 else 1.0
+    negative_magnitude = float(1 << (bits - 1))
+    return np.where(values < 0, values / negative_magnitude, values / positive_max)
+
+
+def _invert_sample_intensity(image: np.ndarray) -> np.ndarray:
+    """Invert sample intensity within the storage type's white-to-black range."""
+    array = np.asarray(image)
+    if array.dtype == np.bool_:
+        return np.logical_not(array)
+    if np.issubdtype(array.dtype, np.integer):
+        info = np.iinfo(array.dtype)
+        if np.issubdtype(array.dtype, np.signedinteger):
+            # Signed dtype endpoints are symmetric except for the extra negative
+            # value. Widen before subtraction so inverting the minimum cannot
+            # overflow, then return to the storage dtype.
+            widened = array.astype(np.int64)
+            return (info.max + info.min - widened).astype(array.dtype)
+        return info.max - array
+    return 1.0 - array
+
+
+def _gray_alpha_to_gray(image: np.ndarray, *, premultiplied: bool = False) -> np.ndarray:
+    """Composite a two-channel greyscale+alpha image over a white background."""
+    array = img_as_float(image)
+    alpha = array[..., 1]
+    gray = array[..., 0] if premultiplied else alpha * array[..., 0]
+    return np.clip((1.0 - alpha) + gray, 0.0, 1.0)
+
+
+def _normalize_decoded_image(image: np.ndarray, *, cmyk: bool = False, invert: bool = False, premultiplied_alpha: bool = False) -> np.ndarray:
+    """Normalize decoder output to a single two-dimensional float image.
+
+    Animated GIFs and multi-page TIFFs can be returned as frame-stacked
+    arrays. Use the first frame, as Pillow does, and normalize integer greyscale
+    rasters to floats so file, URL, and in-memory input decode identically.
+    """
+    array = np.asarray(image)
+    try:
+        # A trailing 1/3/4-length axis is a channel axis; other extra leading
+        # axes are frame/page axes. Pillow already exposes only the first frame
+        # for some in-memory TIFFs, while tifffile exposes the whole stack for
+        # the same file, so normalize both shapes to one frame here.
+        while array.ndim > 3 or (array.ndim == 3 and array.shape[-1] not in (1, 2, 3, 4)):
+            array = array[0]
+    except IndexError:
+        raise CorruptImageError() from None
+
+    if invert:
+        if array.ndim == 2:
+            array = _invert_sample_intensity(array)
+        elif array.ndim == 3 and array.shape[-1] in (1, 2):
+            # MINISWHITE inversion applies to the grey sample, never to alpha.
+            array = array.copy()
+            array[..., 0] = _invert_sample_intensity(array[..., 0])
+
+    if array.ndim == 3:
+        channels = array.shape[-1]
+        if channels == 1:
+            array = array[..., 0]
+        elif channels == 2:
+            array = _gray_alpha_to_gray(array, premultiplied=premultiplied_alpha)
+        elif channels == 4:
+            if cmyk:
+                rgb = _cmyk_to_rgb(array)
+            elif premultiplied_alpha:
+                rgba = img_as_float(array)
+                rgb = np.clip(rgba[..., :3] + (1.0 - rgba[..., 3:4]), 0.0, 1.0)
+            else:
+                rgb = rgba2rgb(array)
+            array = rgb2gray(rgb)
+        elif channels == 3:
+            array = rgb2gray(array)
+    if array.ndim != 2 or array.size == 0:
+        raise CorruptImageError()
+    return _require_finite_image(img_as_float(array))
+
+
+def _source_magic(source: Any) -> bytes | None:
+    """Return the first four bytes of a local path or seekable byte stream."""
+    if isinstance(source, BytesIO):
+        position = source.tell()
+        magic = source.read(4)
+        source.seek(position)
+        return magic
+    if isinstance(source, (str, os.PathLike)) and "://" not in str(source):
+        try:
+            with open(source, "rb") as handle:
+                return handle.read(4)
+        except OSError:
+            return None
+    return None
+
+
+def _decode_pillow_rgb(source: Any) -> np.ndarray:
+    """Decode an image through Pillow's format-aware color conversion."""
+    with Image.open(source) as image:
+        if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+            rgba = image.convert("RGBA")
+            return _require_finite_image(rgb2gray(rgba2rgb(np.asarray(rgba, dtype=np.uint8))))
+        rgb = image.convert("RGB")
+        return _require_finite_image(rgb2gray(np.asarray(rgb, dtype=np.uint8)))
+
+
+def _pillow_has_transparency(source: Any) -> bool:
+    """Return whether Pillow sees transparency metadata in an image."""
+    try:
+        with Image.open(source) as image:
+            return "transparency" in image.info
+    except Exception:
+        return False
+    finally:
+        if isinstance(source, BytesIO):
+            source.seek(0)
+
+
+def _try_decode_pillow_rgb(source: Any) -> np.ndarray | None:
+    """Try Pillow decoding, returning None so another decoder can be tried."""
+    try:
+        return _decode_pillow_rgb(source)
+    except Exception:
+        return None
+
+
+def _try_decode_svg(stream: bytes) -> np.ndarray | None:
+    """Try SVG rasterization, returning None when input is not decodable SVG."""
+    if svg2png is None:
+        return None
+    try:
+        png = svg2png(bytestring=stream)
+    except Exception:
+        # cairosvg raises defusedxml exceptions, ParseError, ValueError, etc.
+        return None
+    return _try_decode_pillow_rgb(BytesIO(png)) if png else None
+
+
+def _download_to_tempfile(url: str) -> str:
+    """Download an HTTP(S) image while preserving its filename extension."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("only HTTP(S) image URLs are supported")
+    suffix = os.path.splitext(parts.path)[1]
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temporary:
+        temporary_name = temporary.name
+    try:
+        # The URL scheme is restricted to HTTP(S) before this point.
+        with urlopen(url) as response, open(temporary_name, "wb") as output:  # nosec B310
+            shutil.copyfileobj(response, output)
+    except Exception:
+        os.unlink(temporary_name)
+        raise
+    return temporary_name
+
+
+def _select_tiff_color_channels(array: np.ndarray, base_channels: int, extrasamples: Any) -> tuple[np.ndarray, bool]:
+    """Keep TIFF color channels plus a declared alpha channel, if present."""
+    if array.ndim != 3 or array.shape[-1] <= base_channels:
+        return array, False
+
+    alpha_position = None
+    premultiplied = False
+    extra_count = array.shape[-1] - base_channels
+    for position, extrasample in enumerate(extrasamples):
+        if position >= extra_count:
+            break
+        if extrasample in (EXTRASAMPLE.ASSOCALPHA, EXTRASAMPLE.UNASSALPHA):
+            alpha_position = position
+            premultiplied = extrasample == EXTRASAMPLE.ASSOCALPHA
+            break
+
+    if alpha_position is None:
+        return array[..., :base_channels], False
+
+    alpha_channel = base_channels + alpha_position
+    selected = np.concatenate((array[..., :base_channels], array[..., alpha_channel : alpha_channel + 1]), axis=-1)
+    return selected, premultiplied
+
+
+def _decode_tiff(source: Any) -> np.ndarray:
+    """Decode TIFF through tifffile's metadata-aware first-page API."""
+    # BytesIO input otherwise uses Pillow's TIFF plugin while paths use
+    # tifffile. Pillow promotes signed 16-bit samples to int32 and exposes
+    # only the first page, changing both scaling and shape.
+    from tifffile import PHOTOMETRIC, TiffFile
+
+    with TiffFile(source) as tiff:
+        # tifffile types pages as a page/frame union even though ordinary
+        # TIFF files expose full tag metadata on their first page.
+        page = cast(Any, tiff.pages[0])
+        if page.photometric not in (PHOTOMETRIC.MINISBLACK, PHOTOMETRIC.MINISWHITE, PHOTOMETRIC.RGB, PHOTOMETRIC.PALETTE, PHOTOMETRIC.SEPARATED):
+            # YCbCr, CIE L*a*b*, and other color spaces must not be mistaken
+            # for RGB. Pillow implements the common conversions; if it does
+            # not support the encoding either, the caller raises a decode error.
+            raise ValueError(f"unsupported TIFF photometric interpretation: {page.photometric!r}")
+        array = page.asarray()
+        if "S" in page.axes:
+            # Planar-separated TIFFs expose samples as a leading plane axis
+            # rather than as trailing channels.
+            array = np.moveaxis(array, page.axes.index("S"), -1)
+        if page.photometric != PHOTOMETRIC.PALETTE:
+            array = _scale_packed_integer_samples(array, page.bitspersample)
+        if page.photometric == PHOTOMETRIC.PALETTE and page.colormap is not None:
+            # Palette samples are indexes into a channel-major colormap;
+            # they are not luminance values.
+            array = page.colormap.T[array]
+            if array.dtype == np.uint16:
+                # TIFF colormaps are 16-bit even for 8-bit palette indexes.
+                # Pillow expands them to 8-bit channels by taking the high byte.
+                array = (array >> 8).astype(np.uint8)
+        premultiplied_alpha = False
+        if page.photometric in (PHOTOMETRIC.MINISBLACK, PHOTOMETRIC.MINISWHITE, PHOTOMETRIC.RGB):
+            base_channels = 3 if page.photometric == PHOTOMETRIC.RGB else 1
+            array, premultiplied_alpha = _select_tiff_color_channels(array, base_channels, page.extrasamples)
+
+        cmyk = page.photometric == PHOTOMETRIC.SEPARATED
+        if cmyk and array.ndim == 3 and array.shape[-1] > 4:
+            # Extra samples are not CMYK inks. Pillow likewise ignores
+            # unspecified extras when converting separated TIFFs to RGB.
+            array = array[..., :4]
+        return _normalize_decoded_image(
+            array,
+            cmyk=cmyk,
+            invert=page.photometric == PHOTOMETRIC.MINISWHITE,
+            premultiplied_alpha=premultiplied_alpha,
+        )
+
+
+def _imread_single_image(source: Any) -> np.ndarray:
+    """Read one image and normalize frames, channels, and dtype."""
+    if isinstance(source, str):
+        parts = urlsplit(source)
+        if parts.scheme in ("http", "https") and parts.netloc:
+            # Materialize URLs through the same local-file/bytes decoder path.
+            # Keeping the suffix also preserves format hints for formats without
+            # reliable magic bytes.
+            temporary = _download_to_tempfile(source)
+            try:
+                return _imread_single_image(temporary)
+            finally:
+                os.unlink(temporary)
+
+    magic = _source_magic(source)
+    if magic in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        try:
+            return _decode_tiff(source)
+        except _NonFiniteImageError:
+            raise
+        except Exception as tiff_error:
+            # tifffile delegates packed sub-byte integers and some compressions
+            # to the optional imagecodecs package. Pillow can decode common
+            # baseline forms itself, so keep path input consistent with bytes.
+            if isinstance(source, BytesIO):
+                source.seek(0)
+            pillow_decoded = _try_decode_pillow_rgb(source)
+            if pillow_decoded is not None:
+                return pillow_decoded
+            raise CorruptImageError() from tiff_error
+    if magic is not None and magic[:3] == b"\xff\xd8\xff":
+        # A four-channel JPEG is CMYK, not RGBA. Pillow knows the JPEG color
+        # transform; treating the raw fourth channel as alpha loses the black
+        # ink channel and produces much too bright images.
+        try:
+            return _decode_pillow_rgb(source)
+        except _NonFiniteImageError:
+            raise
+        except Exception as exc:
+            raise CorruptImageError() from exc
+    if magic in (b"\x89PNG", b"GIF8") and _pillow_has_transparency(source):
+        # imageio drops PNG tRNS and GIF indexed transparency instead of
+        # producing an alpha channel. Pillow preserves that metadata.
+        try:
+            return _decode_pillow_rgb(source)
+        except _NonFiniteImageError:
+            raise
+        except Exception as exc:
+            raise CorruptImageError() from exc
+    try:
+        decoded = imread(source)
+    except (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError):
+        raise
+    except Exception as exc:
+        if isinstance(source, BytesIO):
+            source.seek(0)
+        pillow_decoded = _try_decode_pillow_rgb(source)
+        if pillow_decoded is not None:
+            return pillow_decoded
+        if isinstance(source, (str, os.PathLike)):
+            try:
+                with open(source, "rb") as image_file:
+                    svg_decoded = _try_decode_svg(image_file.read())
+            except OSError:
+                svg_decoded = None
+            if svg_decoded is not None:
+                return svg_decoded
+        raise CorruptImageError() from exc
+    return _normalize_decoded_image(decoded)
 
 
 def _diagonal_differences(matrix: np.ndarray, diagonals: np.ndarray) -> np.ndarray:
@@ -104,6 +455,7 @@ class ImageSignature:
 
         assert type(n_levels) is int, "n_levels should be an integer"
         assert n_levels > 0, f"n_levels should be > 0 ({n_levels!r} given)"
+        assert n_levels <= 127, f"n_levels should fit in an int8 signature ({n_levels!r} given)"
         self.n_levels = n_levels
 
         self.handle_mpo = True
@@ -240,49 +592,52 @@ class ImageSignature:
             if not isinstance(image_or_path, (bytes, bytearray, memoryview)):
                 raise TypeError("bytestream=True requires raw image bytes")
             stream = bytes(image_or_path)
+            imageio_error = None
             try:
-                img = Image.open(BytesIO(stream))
-            except OSError:
-                # could be an svg, attempt to convert
-                if svg2png is None:
-                    raise CorruptImageError()
-                try:
-                    png = svg2png(bytestring=stream)
-                    img = Image.open(BytesIO(png)) if png else None
-                except Exception:
-                    # cairosvg raises defusedxml exceptions, ParseError,
-                    # ValueError, etc. -- any failure means undecodable input
-                    img = None
-                if img is None:
-                    raise CorruptImageError()
-            try:
-                # PIL decodes lazily; truncated data raises here, not at open()
-                img = img.convert("RGB")
-            except OSError:
-                raise CorruptImageError()
-            return rgb2gray(np.asarray(img, dtype=np.uint8))
+                # imageio is the reference decoder used for files and URLs. Using
+                # it for in-memory input too keeps greyscale, CMYK, and animated
+                # rasters representation-independent.
+                return _imread_single_image(BytesIO(stream))
+            except _NonFiniteImageError:
+                # Validation failure is not decoder failure: path and bytes
+                # representations must reject non-finite pixels identically.
+                raise
+            except Exception as exc:
+                # Some Pillow-supported formats are not recognized from a
+                # BytesIO object. Fall back to Pillow before trying the SVG
+                # converter so valid raster input is not rejected prematurely.
+                imageio_error = exc
+
+            # PIL decodes lazily; conversion also validates truncated data.
+            pillow_decoded = _try_decode_pillow_rgb(BytesIO(stream))
+            if pillow_decoded is not None:
+                return pillow_decoded
+
+            # could be an svg, attempt to convert
+            svg_decoded = _try_decode_svg(stream)
+            if svg_decoded is None:
+                raise CorruptImageError() from imageio_error
+            return svg_decoded
 
         if isinstance(image_or_path, (str, os.PathLike)):
-            return imread(image_or_path, as_gray=True)
+            return _imread_single_image(image_or_path)
 
-        if isinstance(image_or_path, bytes):
-            try:
-                img = Image.open(image_or_path)
-                arr = np.array(img.convert("RGB"))
-            except OSError:
-                # try again due to PIL weirdness
-                return imread(image_or_path, as_gray=True)
-            return rgb2gray(arr)
+        if isinstance(image_or_path, (bytes, bytearray, memoryview)):
+            return _imread_single_image(os.fsdecode(bytes(image_or_path)))
 
         # runtime dispatch for untyped callers; statically already narrowed
         if isinstance(image_or_path, np.ndarray):  # pyright: ignore[reportUnnecessaryIsInstance]
+            if image_or_path.size == 0:
+                raise ValueError("image array must be non-empty")
             if image_or_path.ndim == 2:
-                return img_as_float(image_or_path)
+                return _require_finite_image(img_as_float(image_or_path))
             if image_or_path.ndim == 3 and image_or_path.shape[-1] == 1:
-                return img_as_float(image_or_path[..., 0])
+                return _require_finite_image(img_as_float(image_or_path[..., 0]))
+            if image_or_path.ndim == 3 and image_or_path.shape[-1] == 2:
+                return _require_finite_image(_gray_alpha_to_gray(image_or_path))
             if image_or_path.ndim == 3 and image_or_path.shape[-1] == 4:
-                return rgb2gray(image_or_path[..., :3])
-            return rgb2gray(image_or_path)
+                return _require_finite_image(rgb2gray(rgba2rgb(image_or_path)))
+            return _require_finite_image(rgb2gray(image_or_path))
 
         raise TypeError("Path or image required.")
 
@@ -315,6 +670,8 @@ class ImageSignature:
         rw = np.cumsum(np.sum(np.abs(np.diff(image, axis=1)), axis=1))
         # column-wise differences
         cw = np.cumsum(np.sum(np.abs(np.diff(image, axis=0)), axis=0))
+        _require_finite_image(rw)
+        _require_finite_image(cw)
 
         # compute percentiles
         upper_column_limit = np.searchsorted(cw, np.percentile(cw, upper_percentile), side="left")
@@ -323,10 +680,10 @@ class ImageSignature:
         lower_row_limit = np.searchsorted(rw, np.percentile(rw, lower_percentile), side="right")
 
         # if image is nearly featureless, use default region
-        if lower_row_limit > upper_row_limit:
+        if lower_row_limit >= upper_row_limit:
             lower_row_limit = int(lower_percentile / 100.0 * image.shape[0])
             upper_row_limit = int(upper_percentile / 100.0 * image.shape[0])
-        if lower_column_limit > upper_column_limit:
+        if lower_column_limit >= upper_column_limit:
             lower_column_limit = int(lower_percentile / 100.0 * image.shape[1])
             upper_column_limit = int(upper_percentile / 100.0 * image.shape[1])
 
@@ -432,9 +789,10 @@ class ImageSignature:
                 lower_y_lim = int(max([y - p / 2, 0]))
                 upper_y_lim = int(min([lower_y_lim + p, image.shape[1]]))
 
-                avg_grey[i, j] = np.mean(image[lower_x_lim:upper_x_lim, lower_y_lim:upper_y_lim])  # no smoothing here as in the paper
+                with np.errstate(over="ignore", invalid="ignore"):
+                    avg_grey[i, j] = np.mean(image[lower_x_lim:upper_x_lim, lower_y_lim:upper_y_lim])  # no smoothing here as in the paper
 
-        return avg_grey
+        return _require_finite_image(avg_grey)
 
     @staticmethod
     def compute_differentials(grey_level_matrix: np.ndarray, diagonal_neighbors: bool = True) -> np.ndarray:
@@ -503,18 +861,20 @@ class ImageSignature:
             flipped_upper_right = _diagonal_differences(np.fliplr(grey_level_matrix), diagonals)
             flipped_lower_left = -np.pad(flipped_upper_right[1:, 1:], (0, 1), mode="constant")
 
-            return np.dstack([
-                upper_left_neighbors,
-                up_neighbors,
-                np.fliplr(flipped_upper_right),
-                left_neighbors,
-                right_neighbors,
-                np.fliplr(flipped_lower_left),
-                down_neighbors,
-                lower_right_neighbors,
-            ])
+            return _require_finite_image(
+                np.dstack([
+                    upper_left_neighbors,
+                    up_neighbors,
+                    np.fliplr(flipped_upper_right),
+                    left_neighbors,
+                    right_neighbors,
+                    np.fliplr(flipped_lower_left),
+                    down_neighbors,
+                    lower_right_neighbors,
+                ])
+            )
 
-        return np.dstack([up_neighbors, left_neighbors, right_neighbors, down_neighbors])
+        return _require_finite_image(np.dstack([up_neighbors, left_neighbors, right_neighbors, down_neighbors]))
 
     @staticmethod
     def normalize_and_threshold(difference_array: np.ndarray, identical_tolerance: float = 2 / 255.0, n_levels: int = 2) -> None:
@@ -564,19 +924,26 @@ class ImageSignature:
             return None
 
         # bin so that size of bins on each side of zero are equivalent
-        positive_differences = difference_array[difference_array > 0.0]
-        negative_differences = difference_array[difference_array < 0.0]
+        original_differences = difference_array.copy()
+        positive_differences = original_differences[original_differences > 0.0]
+        negative_differences = original_differences[original_differences < 0.0]
 
         positive_cutoffs = np.percentile(positive_differences, np.linspace(0, 100, n_levels + 1)) if positive_differences.size else None
         negative_cutoffs = np.percentile(negative_differences, np.linspace(100, 0, n_levels + 1)) if negative_differences.size else None
 
+        unbinned = np.ones(original_differences.shape, dtype=bool)
+
         if positive_cutoffs is not None:
             for level, interval in enumerate([positive_cutoffs[i : i + 2] for i in range(positive_cutoffs.shape[0] - 1)]):
-                difference_array[(difference_array >= interval[0]) & (difference_array <= interval[1])] = level + 1
+                bin_mask = unbinned & (original_differences >= interval[0]) & (original_differences <= interval[1])
+                difference_array[bin_mask] = level + 1
+                unbinned[bin_mask] = False
 
         if negative_cutoffs is not None:
             for level, interval in enumerate([negative_cutoffs[i : i + 2] for i in range(negative_cutoffs.shape[0] - 1)]):
-                difference_array[(difference_array <= interval[0]) & (difference_array >= interval[1])] = -(level + 1)
+                bin_mask = unbinned & (original_differences <= interval[0]) & (original_differences >= interval[1])
+                difference_array[bin_mask] = -(level + 1)
+                unbinned[bin_mask] = False
 
         return None
 
