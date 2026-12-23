@@ -1,5 +1,5 @@
-Other database backends
-=======================
+Database backends
+=================
 Database backend client libraries are optional extras -- install only the
 one you need:
 
@@ -10,6 +10,47 @@ one you need:
     $ pip install "image-match2[opensearch]"           # OpenSearch driver (+ k-NN)
     $ pip install "image-match2[opensearch-async]"     # async OpenSearch driver (+ k-NN)
     $ pip install "image-match2[mongo]"                # MongoDB driver
+
+Choosing a backend
+------------------
+One constraint shapes every option: final scoring is always the exact
+normalized distance computed client-side (see :doc:`architecture`). The
+backend only generates *candidates*, so no backend choice can make results
+more accurate than the cutoff already guarantees - it can only change how
+many candidates you read, what hardware you need, and how far you scale.
+
+**OpenSearch is the recommended backend for new deployments.** It is the only
+one supporting both query paths: the word index *and* native ``knn_vector``
+search, so you can run either driver - or both - on the same hybrid index.
+Both OpenSearch 2.x and 3.x servers work. Use ``data_type="byte"`` vectors
+for the k-NN path: signatures are born int8, so byte storage is lossless at
+4x smaller memory.
+
+**Word index or k-NN?** The word drivers are the safe default: exact term
+matching, deterministic recall, no HNSW graph memory, fast on modest
+hardware including HDDs. The k-NN drivers are for very large collections
+where scanning word postings costs more than graph traversal - but only with
+SSDs and enough RAM/page cache for the vector working set (see the warning
+below; on memory-starved HDD nodes the word drivers are both faster *and*
+more accurate).
+
+**Elasticsearch is the legacy word-only path.** The driver pins the
+elasticsearch-py 7.x client, whose server line predates production vector
+search entirely. Existing deployments keep working, but nothing new is
+gained there - prefer OpenSearch.
+
+**MongoDB is a compatibility option.** It serves the word-index path only:
+there is no ANN candidate generation and no async driver. The word lookup is
+an inverted-index workload that does not match MongoDB's document model well
+(the per-word index layout hit the server's 64-index-per-collection limit,
+which is why current versions use one wildcard index). Existing collections
+keep working - the wildcard layout and the legacy per-word layout are both
+recognized - but new deployments should prefer OpenSearch.
+
+**No backend at all** is right for small or embedded use: generate signatures
+and compare them directly (see :doc:`quickstart`), or build your own thin
+backend as described at the bottom of this page.
+
 
 OpenSearch
 ----------
@@ -125,7 +166,7 @@ requires (index-level ``knn.algo_param.*`` settings were removed in 3.0).
 
 MongoDB
 -------
-For demonstration purposes we include also a `MongoDB`_ driver:
+The `MongoDB`_ driver implements the word-index path:
 
 .. code-block:: python
 

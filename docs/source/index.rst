@@ -24,6 +24,7 @@ Contents
     
     start
     quickstart
+    architecture
     signatures
     searches
     backends
