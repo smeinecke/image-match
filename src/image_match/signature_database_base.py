@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
@@ -156,18 +157,17 @@ class SignatureDatabaseBase:
         [0, 1]
 
         Note that signature elements can be repeated, and any mismatch in length
-        is chopped off in the last word (which will be padded with zeros). Since
-        these numbers run from -2..2, there 5 possibilites.  Adding 2 to each word
-        makes them strictly non-negative, then the quantity, and transforming to
-        base-5 makes unique integers. For the first word:
+        is chopped off in the last word (which will be padded with zeros). Before
+        encoding, word arrays are squeezed to -1, 0, or 1. Adding 1 to each
+        element makes the digits non-negative, and transforming from base 3
+        makes unique integers. The first word above squeezes to [0, 1, 1]:
 
-        [0, 1, 2] + 2 = [2, 3, 4]
-        [5**0, 5**1, 5**2] = [1, 5, 25]
-        dot([2, 3, 4], [1, 5, 25]) = 2 + 15 + 100 = 117
+        [0, 1, 1] + 1 = [1, 2, 2]
+        [3**0, 3**1, 3**2] = [1, 3, 9]
+        dot([1, 2, 2], [1, 3, 9]) = 1 + 6 + 18 = 25
 
-        So the integer word is 117.  Storing all the integer words as different
-        database columns or fields gives us the speedy lookup. In practice, word
-        arrays are 'squeezed' to between -1..1 before encoding.
+        So the integer word is 25. Storing all the integer words as different
+        database columns or fields gives us the speedy lookup.
 
         Args:
             k (Optional[int]): the width of a word (default 16)
@@ -191,6 +191,8 @@ class SignatureDatabaseBase:
             raise TypeError("n_grid should be an integer")
         if k < 1:
             raise ValueError(f"k should be > 0 (got {k!r})")
+        if k > 39:
+            raise ValueError(f"k should be <= 39 for signed 64-bit word encoding (got {k!r})")
         if N < 1:
             raise ValueError(f"N should be > 0 (got {N!r})")
 
@@ -203,21 +205,23 @@ class SignatureDatabaseBase:
             raise TypeError("distance_cutoff should be a float")
         if distance_cutoff < 0.0:
             raise ValueError(f"distance_cutoff should be >= 0 (got {distance_cutoff!r})")
+        if math.isnan(distance_cutoff):
+            raise ValueError("distance_cutoff should not be NaN")
 
         self.distance_cutoff = float(distance_cutoff)
 
         self.crop_percentile = crop_percentile
 
-        self.gis = ImageSignature(n=n_grid, crop_percentiles=crop_percentile, *signature_args, **signature_kwargs)
+        self.gis = ImageSignature(n_grid, crop_percentile, *signature_args, **signature_kwargs)
 
     def add_image(
-        self, path: str, img: ImageInput | None = None, bytestream: bool = False, metadata: dict[str, Any] | None = None, *args: Any, **kwargs: Any
+        self, path: ImageInput, img: ImageInput | None = None, bytestream: bool = False, metadata: dict[str, Any] | None = None, *args: Any, **kwargs: Any
     ) -> None:
         """Add a single image to the database
 
         Args:
-            path (string): path or identifier for image. If img=None, then path is assumed to be
-                a URL or filesystem path
+            path (string or image data): path or identifier for image. If img=None and the input is
+                not already in-memory image data, then path is assumed to be a URL or filesystem path
             img (Optional[string]): usually raw image data. In this case, path will still be stored, but
                 a signature will be generated from data in img. If bytestream is False, but img is
                 not None, then img is assumed to be the URL or filesystem path. Thus, you can store
@@ -293,7 +297,7 @@ class SignatureDatabaseBase:
                 imgs=images[start : start + chunk_size],
             )
             chunk_kwargs = dict(kwargs)
-            if start + chunk_size < len(paths):
+            if start + chunk_size < len(paths) and chunk_kwargs.get("refresh_after"):
                 chunk_kwargs["refresh_after"] = False  # refresh once, on the last chunk
             total += self.insert_records(records, **chunk_kwargs)
         return total
@@ -307,6 +311,8 @@ class SignatureDatabaseBase:
         imgs: list[ImageInput | None] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate a record per input, optionally on a thread pool."""
+        if n_threads < 1:
+            raise ValueError(f"n_threads must be at least 1 (got {n_threads!r})")
         metas = _normalize_metadata(metadata, len(paths))
         images = _normalize_imgs(imgs, len(paths))
 
@@ -373,6 +379,9 @@ class SignatureDatabaseBase:
                 ]
 
         """
+        if n_threads < 1:
+            raise ValueError(f"n_threads must be at least 1 (got {n_threads!r})")
+
         records = self._orientation_records(path, all_orientations=all_orientations, bytestream=bytestream)
 
         if n_threads > 1 and len(records) > 1:
@@ -441,15 +450,14 @@ def _normalize_metadata(metadata: dict[str, Any] | list[dict[str, Any] | None] |
 
 
 def dedupe_results(result: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop duplicate ids and sort by dist."""
-    ids = set()
-    unique = []
+    """Drop duplicate ids, keeping the best distance, and sort by dist."""
+    best_by_id = {}
     for item in result:
-        if item["id"] not in ids:
-            unique.append(item)
-            ids.add(item["id"])
+        item_id = item["id"]
+        if item_id not in best_by_id or item["dist"] < best_by_id[item_id]["dist"]:
+            best_by_id[item_id] = item
 
-    return sorted(unique, key=itemgetter("dist"))
+    return sorted(best_by_id.values(), key=itemgetter("dist"))
 
 
 def _normalize_imgs(imgs: list[ImageInput | None] | None, count: int) -> list[ImageInput | None]:
@@ -637,6 +645,8 @@ def words_to_int(word_array: np.ndarray) -> np.ndarray:
 
     """
     width = word_array.shape[1]
+    if width > 39:
+        raise ValueError(f"word width should be <= 39 for signed 64-bit word encoding (got {width!r})")
 
     # Three states (-1, 0, 1)
     coding_vector = 3 ** np.arange(width)
