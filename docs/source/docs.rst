@@ -14,19 +14,22 @@ To build the docs, simply run
 
 .. code-block:: bash
 
-    $ docker-compose up bdocs
+    $ docker compose up --build bdocs
 
 Or if you prefer, start a ``bash`` session,
 
 .. code-block:: bash
 
-    $ docker-compose run --rm bdocs bash
+    $ docker compose run --rm bdocs bash
 
 and build the docs:
 
 .. code-block:: bash
 
-    root@a651959a1f2d:/usr/src/app/docs# make html
+    $ sphinx-build -W -b html docs/source /docs-html
+
+The generated HTML is stored in a Docker volume shared with the viewer service,
+so the build does not create root-owned files in the checkout.
 
 
 Viewing the documentation
@@ -35,7 +38,7 @@ You can start a little web server to view the docs at http://localhost:40080/
 
 .. code-block:: bash
 
-    $ docker-compose up -d vdocs
+    $ docker compose up -d vdocs
 
 .. note:: If you are using ``docker-machine`` you need to replace ``localhost``
     with the ``ip`` of the machine (e.g.: ``docker-machine ip tm`` if your

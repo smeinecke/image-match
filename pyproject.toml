@@ -148,7 +148,7 @@ reportPrivateUsage = false
 exclude = ["**/__pycache__", "**/dist", "**/build", "**/venv", "**/.venv", "tests", "docs", "mutants"]
 
 [tool.bandit]
-exclude_dirs = [".venv", "tests"]
+exclude_dirs = [".venv", "tests", "mutants"]
 # B101: asserts are intentional input validation; callers may rely on AssertionError
 skips = ["B101"]
 
@@ -160,6 +160,7 @@ sort_by_size = true
 
 [tool.mutmut]
 source_paths = ["src/image_match/", "tools/migrate_to_knn.py"]
+on_dependency_change = "rerun"
 pytest_add_cli_args_test_selection = ["tests/", "-m", "not integration"]
 mutate_only_covered_lines = true
 # Lines whose mutations can never change behaviour:

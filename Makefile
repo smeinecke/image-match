@@ -63,10 +63,10 @@ vulture:
 	uv run vulture . --exclude .venv,tests,docs,mutants --make-whitelist
 
 complexity:
-	uv run radon cc . -a -nc
+	uv run radon cc . -a -nc -i mutants
 
 xenon:
-	uv run xenon -b D -m B -a B .
+	uv run xenon -b D -m B -a B . -i mutants
 
 bandit:
 	uv run bandit -c pyproject.toml -r .

@@ -7,7 +7,6 @@ services:
     container_name: image-match
     volumes:
       - .:/usr/src/app/
-      - /usr/src/app/.venv
     depends_on:
      - "elasticsearch"
      - "mongodb"
@@ -69,14 +68,17 @@ services:
     image: ascribe/image-match
     container_name: bdocs
     volumes:
-      - .:/usr/src/app/
-      - /usr/src/app/.venv
+      - .:/usr/src/app:ro
+      - docs-build:/docs-html
     working_dir: /usr/src/app
-    command: uv run --all-extras make docs
+    command: sphinx-build -W -b html docs/source /docs-html
 
   vdocs:
     image: nginx:alpine
     ports:
       - '40080:80'
     volumes:
-      - ./docs/build/html:/usr/share/nginx/html
+      - docs-build:/usr/share/nginx/html:ro
+
+volumes:
+  docs-build:
