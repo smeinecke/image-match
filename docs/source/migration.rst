@@ -72,14 +72,23 @@ Options:
     the migrated range into cheap reads instead of tens of millions of
     redundant k-NN upserts (which also trigger HNSW merges).
 ``--delete-source``
-    drop the source index after verification passes
+    drop the source index only after both the sample verification and a full
+    per-id completeness verification pass. Writes to the source and changes
+    to a source alias must be quiesced before using this option: scrolling is
+    point-in-time, so images added concurrently with the migration or
+    verification cannot be guaranteed to be present in the target.
 
 Documents whose signature length doesn't match ``--dimension`` are skipped and
-reported, not fatal. If the target index already exists, documents are appended
-into it (overwriting by ``_id``). Transient bulk failures (shard
-unavailability during merges or node restarts) are retried with exponential
-backoff instead of aborting the run. The tool prints detected source/target
-server type and version before copying.
+reported, not fatal. Any such document prevents ``--delete-source`` because it
+cannot be represented in the target index. Source and target names must be
+single indexes or single-index aliases; index patterns and multi-index aliases
+are rejected so same-id documents cannot be collapsed or destructively
+mis-verified. With ``--delete-source``, a single-index source alias is resolved
+to its concrete backing index before deletion. If the target index already
+exists, documents are appended into it (overwriting by ``_id``). Transient bulk
+failures (shard unavailability during merges or node restarts) are retried with
+exponential backoff instead of aborting the run. The tool prints detected
+source/target server type and version before copying.
 
 .. note::
    k-NN write amplification (Lucene merges + HNSW graph build) is the real

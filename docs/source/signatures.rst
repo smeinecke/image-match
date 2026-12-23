@@ -79,9 +79,17 @@ Step 1 — decode and convert to greyscale
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Any input (path, URL, bytes, or numpy array) is decoded and reduced to a
-single-channel float array in ``[0, 1]``. Our Mona Lisa is 687×1024 pixels.
-Colour information is discarded at this point — which is why the signature is
-insensitive to palette shifts.
+single-channel float array. Standard integer raster formats are normalized to
+``[0, 1]``; floating-point raster data keeps its numeric range. The same
+encoded image produces the same greyscale array whether it is supplied as a
+file/URL or as in-memory bytes. Animated or multi-page raster formats use their
+first frame. Alpha channels are composited over white, while palette, CMYK,
+planar, packed sub-byte, extra-sample, and white-is-zero TIFF encodings are
+converted according to their format metadata. Non-finite input values are rejected with ``ValueError``,
+as are finite ranges whose intermediate neighbour differences overflow
+floating-point representation. Our Mona Lisa is 687×1024 pixels. Colour
+information is discarded at this point — which is why the signature is insensitive to palette
+shifts.
 
 .. image:: _images/sig_step_gray.jpg
 
@@ -191,8 +199,8 @@ index scale to billions of images.
             S --> T["keep dist &lt; distance_cutoff (0.45)<br/>dedupe → sort by dist"]
         end
 
-With ``all_orientations=True`` the query is expanded to up to 8
-rotations/mirrors/inversions of the same image.
+With ``all_orientations=True`` the query is expanded to 16 combinations of
+rotation, mirroring, and color inversion (including the unmodified image).
 
 The OpenSearch k-NN drivers skip the word pre-filter entirely — the 648-dim
 ``signature`` is stored as a ``knn_vector`` and searched directly with

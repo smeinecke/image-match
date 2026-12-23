@@ -14,10 +14,10 @@ rates of up to 10,000 images/s.
 
 > **Note:** this algorithm detects *near-duplicates* — think copyright
 > violation detection. It is **not** meant for conceptually similar images
-> (see [this issue](https://github.com/edjo-labs/image-match/issues/62) and
+> (see [this issue](https://github.com/rhsimplex/image-match/issues/62) and
 > [this video](https://www.youtube.com/watch?v=DfWLBzArzKE)). For a different
 > approach, see the [libpuzzle reference implementation](https://github.com/jedisct1/libpuzzle)
-> or Pavlov's [containerized fork](https://github.com/pavlovml/match).
+> or Pavlov's [containerized fork](https://github.com/dsys/match).
 
 ## Features
 

@@ -21,7 +21,8 @@ up and running. Once that's done, you can set it up like so:
 
 By default, the Elasticsearch index name is ``'images'``, but you can change
 it via the ``index`` parameter. The ``size`` and ``timeout`` parameters control
-how many word matches are retrieved per search and how long to wait for them.
+how many word matches are retrieved per search and the server-side search
+timeout (an Elasticsearch/OpenSearch duration string such as ``"10s"``).
 
 Now, let's store those pictures from before in the database:
 
@@ -107,7 +108,7 @@ Which now returns only the unmodified, catless Mona Lisas:
       'metadata': None,
       'path': u'https://pixabay.com/static/uploads/photo/2012/11/28/08/56/mona-lisa-67506_960_720.jpg',
       'score': 7.937254},
-     {'dist': 0.23889600350807427,
+     {'dist': 0.22095170140933634,
       'id': u'AVMyXMpV0osmmAxpPvxx',
       'metadata': None,
       'path': u'https://upload.wikimedia.org/wikipedia/commons/thumb/e/ec/Mona_Lisa,_by_Leonardo_da_Vinci,_from_C2RMF_retouched.jpg/687px-Mona_Lisa,_by_Leonardo_da_Vinci,_from_C2RMF_retouched.jpg',
@@ -200,12 +201,25 @@ Returns our previous results along with a new one:
       ...
      ]
 
-Where we can see a little extra info. ``image-match`` doesn't provide anyway to query
-the metadata directly, but the user can use Elasticsearch's QL, for example with:
+Where we can see a little extra info. Metadata can also restrict image search
+results with ``pre_filter``. On Elasticsearch and OpenSearch this is a standard
+query clause (or a list of clauses) added in filter context. For example, when
+``metadata.things`` is mapped as a keyword:
 
 .. code-block:: python
 
-    ses.es.search('images', body={'query': {'match': {'metadata.things': 'stuff!'}}})
+    ses.search_image(
+        'https://c2.staticflickr.com/8/7158/6814444991_08d82de57e_z.jpg',
+        pre_filter={'term': {'metadata.things': 'stuff!'}},
+    )
+
+Only matching documents are considered for image-signature rescoring. The same
+filter clauses can be queried directly through the underlying client when
+needed:
+
+.. code-block:: python
+
+    ses.es.search(index='images', body={'query': {'match': {'metadata.things': 'stuff!'}}})
 
 Tuning search speed
 ^^^^^^^^^^^^^^^^^^^
@@ -219,8 +233,8 @@ On large indexes, the word-overlap query can be made cheaper:
   context, skipping BM25 scoring entirely. The returned ``score`` is then
   constant and meaningless — sort by ``dist`` (``search_image`` already does).
 * ``n_threads`` — ``search_image(..., all_orientations=True, n_threads=8)``
-  runs the 16 orientation queries concurrently. The async drivers always run
-  them concurrently via ``asyncio.gather``.
+  runs the 16 orientation queries concurrently. The async drivers run them
+  concurrently by default and use ``n_threads`` as a concurrency limit.
 * MongoDB: ``n_parallel_words`` (default ``4``, ``None`` = ``cpu_count()``)
   controls how many word queries run concurrently per search, and
   ``word_limit`` caps how many of the N words are scanned at all.

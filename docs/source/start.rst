@@ -1,106 +1,65 @@
 Getting started
 ===============
-You'll need a (scientific) Python distribution and a database backend.
-Currently we use Elasticsearch as a backend.
+``image-match`` requires Python 3.13 or newer. Its scientific Python
+dependencies (NumPy, Pillow, and scikit-image) are installed automatically by
+pip. A database backend is optional if you only want to generate and compare
+signatures locally.
 
+Choose a backend
+----------------
+For searching a corpus, use one of the supported backends:
 
-numpy, PIL, skimage, etc.
--------------------------
-``image_match`` requires several scientific Python packages. Although they can
-be installed and built individually, they are often bundled in a custom Python
-distribution, for instance `Anaconda`_. Installation instructions can be found
-`here <https://www.continuum.io/downloads#_unix>`_.
+* Elasticsearch 7.x
+* OpenSearch 2.x or 3.x
+* MongoDB 4.4 or newer
 
-You can set up ``image_match`` without a prebuilt distribution, but the
-performance may suffer. Note that ``scipy`` and ``numpy`` require many
-system-level dependencies that you made need to install first.
+The repository's Docker Compose stack is the easiest way to run them locally.
+For example, to start OpenSearch 2.x on port 9201:
 
+.. code-block:: bash
 
-Elasticsearch
--------------
-If you just want to generate and compare image signatures, you can skip this
-step. If you want to search over a corpus of millions or billions of image
-signatures, you will need a database backend. We built ``image_match`` around
-`Elasticsearch`_ (OpenSearch and MongoDB are also supported). See `download and installation instructions <https://www.elastic.co/downloads/elasticsearch>`_.  We're using
-``Elasticsearch 7.x`` in these examples.
+    $ docker compose up -d opensearch
 
+Elasticsearch listens on port 9200, OpenSearch 3.x on port 9202, and MongoDB on
+port 27017 in the compose configuration.
 
 Install image-match
 -------------------
-Here are a few options:
-
-Install with pip
-^^^^^^^^^^^^^^^^
+Install the distribution and the extra for your backend:
 
 .. code-block:: bash
 
-    $ pip install numpy
-    $ pip install scipy
-    $ pip install "image-match2[elasticsearch]"   # or [opensearch], [mongo]
+    $ pip install "image-match2[opensearch]"       # OpenSearch
+    $ pip install "image-match2[elasticsearch]"    # Elasticsearch
+    $ pip install "image-match2[mongo]"            # MongoDB
 
 The PyPI distribution is named ``image-match2``; the import package remains
-``image_match``. The backend client libraries are optional extras; install only
-the one you use. Async driver variants are available as
-``[elasticsearch-async]`` and ``[opensearch-async]``. See :doc:`backends` for
-details.
+``image_match``. Async driver variants are available as
+``[elasticsearch-async]`` and ``[opensearch-async]``. Signature generation by
+itself needs no backend extra:
+
+.. code-block:: bash
+
+    $ pip install image-match2
 
 Build from source
-^^^^^^^^^^^^^^^^^
-
-1. Clone this repository:
-
-    .. code-block:: bash
-  
-        $ git clone https://github.com/ascribe/image-match.git
-
-2. Install ``image_match``
-
-    From the project directory:
-  
-    .. code-block:: bash
-    
-        $ pip install numpy
-        $ pip install scipy
-        $ pip install .
-
-Make sure elasticsearch is running (optional)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-For example, on Ubuntu you can check with:
-
-.. code-block:: bash
-    
-    $ sudo service elasticsearch status
-
-
-If it's not running, simply run:
+-----------------
+Clone the maintained repository and install the project with uv:
 
 .. code-block:: bash
 
-    $ sudo service elasticsearch start
+    $ git clone https://github.com/smeinecke/image-match.git
+    $ cd image-match
+    $ uv sync --all-extras
 
-
-On OSX, to have ``launchd`` start elasticsearch, run : 
-
-.. code-block:: bash
-
-    $ brew services start elasticsearch
-
-or simply run ,
+For a minimal local installation without the development tools, use pip from
+the project directory instead:
 
 .. code-block:: bash
 
-    $ elasticsearch
+    $ pip install .
 
-Docker
-^^^^^^
-We have a ``Docker`` image that takes care of setting up ``image_match`` and
-elasticsearch. Consider it an alternative to the methods described above.
-
-.. code-block:: bash
-
-    $ docker pull ascribe/image-match
-    $ docker run -it ascribe/image-match /bin/bash
-
-
-.. _Anaconda: https://www.continuum.io/why-anaconda
-.. _Elasticsearch: https://www.elastic.co/
+Next steps
+----------
+Continue with :doc:`quickstart` for a minimal working example, or
+:doc:`searches` for the complete search API.

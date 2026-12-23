@@ -95,17 +95,17 @@ def main() -> None:
     rgb = Image.open(INPUT).convert("RGB")
     gray = gis.preprocess_image(str(INPUT))
 
-    # step 1 — grayscale
+    # step 1 - grayscale
     Image.fromarray((gray * 255).astype(np.uint8), "L").convert("RGB").save(SRC / "sig_step_gray.jpg")
 
-    # step 2 — crop bounds
+    # step 2 - crop bounds
     limits = gis.crop_image(gray, lower_percentile=gis.lower_percentile, upper_percentile=gis.upper_percentile)
     (top, bottom), (left, right) = limits
     img = rgb.copy()
     ImageDraw.Draw(img).rectangle([left, top, right, bottom], outline=(230, 30, 30), width=4)
     img.save(SRC / "sig_step_crop.jpg")
 
-    # step 3 — grid centres + one PxP window
+    # step 3 - grid centres + one PxP window
     x_coords, y_coords = gis.compute_grid_points(gray, n=gis.n, window=limits)
     p = gis.P if gis.P is not None else max(2.0, int(0.5 + min(gray.shape) / 20.0))
     img = rgb.copy()
@@ -117,20 +117,20 @@ def main() -> None:
     d.rectangle([cy - p / 2, cx - p / 2, cy + p / 2, cx + p / 2], outline=(40, 200, 60), width=3)
     img.save(SRC / "sig_step_grid.jpg")
 
-    # step 4 — nxn mean grey levels
+    # step 4 - nxn mean grey levels
     avg_grey = gis.compute_mean_level(gray, x_coords, y_coords, P=gis.P)
     matrix_image(avg_grey, cell=36).save(SRC / "sig_step_meanlevel.png")
 
-    # step 5 — raw neighbour differences
+    # step 5 - raw neighbour differences
     diff_mat = gis.compute_differentials(avg_grey, diagonal_neighbors=gis.diagonal_neighbors)
     compass_image(diff_mat).save(SRC / "sig_step_diff.png")
 
-    # step 6 — thresholded signature (the actual 648-dim vector)
+    # step 6 - thresholded signature (the actual 648-dim vector)
     binned = diff_mat.copy()
     gis.normalize_and_threshold(binned, identical_tolerance=gis.identical_tolerance, n_levels=gis.n_levels)
     compass_image(binned, binned=True).save(SRC / "sig_step_signature.png")
 
-    # step 7 — words before int encoding
+    # step 7 - words before int encoding
     signature = np.ravel(binned).astype("int8")
     words = get_words(signature, 16, 63)  # default k, N from SignatureDatabaseBase
     max_contrast(words)

@@ -139,6 +139,15 @@ For demonstration purposes we include also a `MongoDB`_ driver:
 
 now you can use the same functionality as above like ``ses.add_image(...)``.
 
+The driver indexes all ``simple_word_*`` fields through one wildcard index
+rather than one index per word. This avoids MongoDB's 64-index-per-collection
+limit and keeps only a few index files open per collection; applications can
+still add their own indexes on fields such as ``path`` or ``metadata``.
+Collections created by older versions with individual word indexes remain
+compatible and are not reindexed automatically. Wildcard indexes require
+MongoDB 4.4 or newer. Index setup is performed before insertion, so an index
+failure does not leave a hidden partial write.
+
 We tried to separate signature logic from the database insertion/search as much
 as possible.  To write your own database backend, you can inherit from the
 ``SignatureDatabaseBase`` class and override the appropriate methods:

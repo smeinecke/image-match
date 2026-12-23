@@ -3,7 +3,7 @@ Documentation
 
 This section contains instructions to build and view the documentation locally,
 using the ``docker-compose.yml`` file of the ``image-match`` repository:
-https://github.com/ascribe/image-match.
+https://github.com/smeinecke/image-match.
 
 If you do not have a clone of the repo, you need to get one.
 
