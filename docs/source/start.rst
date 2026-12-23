@@ -36,11 +36,13 @@ Install with pip
 
     $ pip install numpy
     $ pip install scipy
-    $ pip install "image-match[elasticsearch]"   # or [opensearch], [mongo]
+    $ pip install "image-match2[elasticsearch]"   # or [opensearch], [mongo]
 
-The backend client libraries are optional extras; install only the one you
-use. Async driver variants are available as ``[elasticsearch-async]`` and
-``[opensearch-async]``. See :doc:`backends` for details.
+The PyPI distribution is named ``image-match2``; the import package remains
+``image_match``. The backend client libraries are optional extras; install only
+the one you use. Async driver variants are available as
+``[elasticsearch-async]`` and ``[opensearch-async]``. See :doc:`backends` for
+details.
 
 Build from source
 ^^^^^^^^^^^^^^^^^

@@ -18,7 +18,7 @@ project = "image_match"
 copyright = "2016, Ryan Henderson"
 author = "Ryan Henderson"
 try:
-    release = _pkg_version("image-match")
+    release = _pkg_version("image-match2")
 except Exception:
     release = "0.0.0"
 version = release

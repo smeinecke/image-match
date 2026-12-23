@@ -1,8 +1,8 @@
 [![CI](https://github.com/smeinecke/image-match/actions/workflows/check.yml/badge.svg)](https://github.com/smeinecke/image-match/actions/workflows/check.yml)
-[![PyPI](https://img.shields.io/pypi/v/image-match.svg)](https://pypi.python.org/pypi/image-match)
+[![PyPI](https://img.shields.io/pypi/v/image-match2.svg)](https://pypi.org/project/image-match2/)
 [![Release](https://img.shields.io/github/v/release/smeinecke/image-match)](https://github.com/smeinecke/image-match/releases)
 [![Documentation Status](https://github.com/smeinecke/image-match/actions/workflows/docs.yml/badge.svg)](https://smeinecke.github.io/image-match/)
-[![Python](https://img.shields.io/badge/python-%3E%3D3.13-blue)](https://pypi.org/project/image-match/)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.13-blue)](https://pypi.org/project/image-match2/)
 
 ![image-match](https://cloud.githubusercontent.com/assets/6517700/17741093/41040a64-649b-11e6-8499-48b78ddca56b.png)
 
@@ -33,12 +33,13 @@ rates of up to 10,000 images/s.
 ## Install
 
 ```bash
-pip install "image-match[opensearch]"   # or [elasticsearch], [mongo]
+pip install "image-match2[opensearch]"   # or [elasticsearch], [mongo]
 ```
 
-Backend client libraries are optional extras — install only what you use
-(`elasticsearch-async`, `opensearch-async` for the async drivers). Signature
-generation alone needs no extra.
+The PyPI distribution is named `image-match2`; the import package remains
+`image_match`. Backend client libraries are optional extras — install only
+what you use (`elasticsearch-async`, `opensearch-async` for the async drivers).
+Signature generation alone needs no extra.
 
 ## Quick start
 

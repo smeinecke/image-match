@@ -69,7 +69,7 @@ class SignatureOpenSearchKNN(SignatureOpenSearch):
     tools/migrate_to_knn.py for converting an existing index.
 
     Requires the 'opensearch' extra:
-        pip install image-match[opensearch]
+        pip install image-match2[opensearch]
 
     Examples:
         >>> from opensearchpy import OpenSearch

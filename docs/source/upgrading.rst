@@ -22,11 +22,15 @@ Breaking changes
 ----------------
 Python version
     Requires **Python 3.13 or newer** (1.x targeted Python 2.7/early 3.x).
+PyPI distribution name
+    The 2.x continuation is published as ``image-match2`` because the original
+    ``image-match`` distribution remains occupied by the 1.x project. The
+    import package is still ``image_match``.
 Backend dependencies are extras
     ``elasticsearch``, ``opensearch-py``, and ``pymongo`` are no longer
     installed by default. Install the extra for your backend::
 
-        pip install "image-match[elasticsearch]"   # or [opensearch], [mongo],
+        pip install "image-match2[elasticsearch]"   # or [opensearch], [mongo],
                                                    # [elasticsearch-async], …
 ``SignatureES`` constructor
     * ``doc_type`` was removed — Elasticsearch 7 no longer uses mapping types.

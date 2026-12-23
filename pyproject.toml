@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "image-match"
+name = "image-match2"
 dynamic = ["version"]
 description = "image_match is a simple package for finding approximate image matches from a corpus."
 readme = "README.md"

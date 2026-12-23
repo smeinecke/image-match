@@ -794,7 +794,7 @@ wheels = [
 ]
 
 [[package]]
-name = "image-match"
+name = "image-match2"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },

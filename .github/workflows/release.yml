@@ -58,14 +58,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/') && github.repository == 'smeinecke/image-match'
     environment:
       name: pypi
-      url: https://pypi.org/p/image-match
+      url: https://pypi.org/p/image-match2
     permissions:
       id-token: write # For OIDC trusted publishing
       contents: read
 
     # NOTE: Trusted publishing must be configured on pypi.org:
-    # 1. Go to https://pypi.org/manage/project/image-match/settings/publishing/
-    # 2. Add a new "pending publisher" with:
+    # 1. Go to https://pypi.org/manage/account/publishing/
+    # 2. Add a new pending publisher with:
+    #    - PyPI project name: image-match2
     #    - Owner: smeinecke
     #    - Repository: image-match
     #    - Workflow: release.yml

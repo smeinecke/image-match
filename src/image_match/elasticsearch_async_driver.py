@@ -20,7 +20,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
     in async services such as FastAPI.
 
     Requires the 'elasticsearch-async' extra:
-        pip install image-match[elasticsearch-async]
+        pip install image-match2[elasticsearch-async]
 
     Examples:
         >>> from elasticsearch import AsyncElasticsearch

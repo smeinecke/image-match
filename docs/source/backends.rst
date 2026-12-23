@@ -5,11 +5,11 @@ one you need:
 
 .. code-block:: bash
 
-    $ pip install "image-match[elasticsearch]"        # Elasticsearch driver
-    $ pip install "image-match[elasticsearch-async]"  # async Elasticsearch driver
-    $ pip install "image-match[opensearch]"           # OpenSearch driver (+ k-NN)
-    $ pip install "image-match[opensearch-async]"     # async OpenSearch driver (+ k-NN)
-    $ pip install "image-match[mongo]"                # MongoDB driver
+    $ pip install "image-match2[elasticsearch]"        # Elasticsearch driver
+    $ pip install "image-match2[elasticsearch-async]"  # async Elasticsearch driver
+    $ pip install "image-match2[opensearch]"           # OpenSearch driver (+ k-NN)
+    $ pip install "image-match2[opensearch-async]"     # async OpenSearch driver (+ k-NN)
+    $ pip install "image-match2[mongo]"                # MongoDB driver
 
 OpenSearch
 ----------

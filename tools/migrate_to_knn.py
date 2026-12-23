@@ -18,7 +18,7 @@ Usage:
     uv run python tools/migrate_to_knn.py ... --slices 8
 
 Requires image-match plus the relevant client extras
-(image-match[elasticsearch] and/or image-match[opensearch]).
+(image-match2[elasticsearch] and/or image-match2[opensearch]).
 """
 
 from __future__ import annotations
@@ -59,12 +59,12 @@ def make_client(url: str, server_type: str, timeout: int = 30) -> Any:
         try:
             from opensearchpy import OpenSearch
         except ImportError as e:
-            raise SystemExit("opensearch-py is required: pip install image-match[opensearch]") from e
+            raise SystemExit("opensearch-py is required: pip install image-match2[opensearch]") from e
         return OpenSearch(url, timeout=timeout, retry_on_timeout=True, max_retries=3)
     try:
         from elasticsearch import Elasticsearch
     except ImportError as e:
-        raise SystemExit("elasticsearch is required: pip install image-match[elasticsearch]") from e
+        raise SystemExit("elasticsearch is required: pip install image-match2[elasticsearch]") from e
     try:
         return Elasticsearch(url, request_timeout=timeout, retry_on_timeout=True, max_retries=3)
     except TypeError:  # elasticsearch-py 7.x uses 'timeout'

@@ -28,7 +28,7 @@ class AsyncSignatureOpenSearchKNN(AsyncSignatureOpenSearch):
     opensearch_knn_driver.knn_index_body() or tools/migrate_to_knn.py.
 
     Requires the 'opensearch-async' extra:
-        pip install image-match[opensearch-async]
+        pip install image-match2[opensearch-async]
 
     Examples:
         >>> from opensearchpy import AsyncOpenSearch

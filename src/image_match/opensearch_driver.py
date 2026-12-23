@@ -55,7 +55,7 @@ class SignatureOpenSearch(SignatureES["OpenSearch"]):
     passed through params because opensearch-py reserves those kwargs.
 
     Install the client with the 'opensearch' extra:
-        pip install image-match[opensearch]
+        pip install image-match2[opensearch]
 
     Examples:
         >>> from opensearchpy import OpenSearch

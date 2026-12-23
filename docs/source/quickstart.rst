@@ -9,7 +9,7 @@ Install
 
 .. code-block:: bash
 
-    $ pip install "image-match[opensearch]"   # or [elasticsearch], [mongo]
+    $ pip install "image-match2[opensearch]"   # or [elasticsearch], [mongo]
 
 Start a backend
 ---------------

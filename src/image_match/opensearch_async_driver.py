@@ -18,7 +18,7 @@ class AsyncSignatureOpenSearch(AsyncSignatureES["AsyncOpenSearch"]):
     because opensearch-py reserves those kwargs.
 
     Requires the 'opensearch-async' extra:
-        pip install image-match[opensearch-async]
+        pip install image-match2[opensearch-async]
 
     Examples:
         >>> from opensearchpy import AsyncOpenSearch
