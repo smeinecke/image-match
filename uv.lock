@@ -800,6 +800,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pillow" },
     { name = "scikit-image" },
+    { name = "tifffile" },
 ]
 
 [package.optional-dependencies]
@@ -864,7 +865,7 @@ requires-dist = [
     { name = "opensearch-py", marker = "extra == 'opensearch'", specifier = ">=2.4" },
     { name = "opensearch-py", extras = ["async"], marker = "extra == 'opensearch-async'", specifier = ">=2.4" },
     { name = "pillow", specifier = ">=10.0" },
-    { name = "pymongo", marker = "extra == 'mongo'", specifier = ">=4.0" },
+    { name = "pymongo", marker = "extra == 'mongo'", specifier = ">=4.18" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pytest-asyncio", marker = "extra == 'test'" },
     { name = "pytest-cov", marker = "extra == 'test'" },
@@ -873,6 +874,7 @@ requires-dist = [
     { name = "sphinx", marker = "extra == 'docs'", specifier = ">=8.0" },
     { name = "sphinx-rtd-theme", marker = "extra == 'docs'", specifier = ">=3.0" },
     { name = "sphinxcontrib-mermaid", marker = "extra == 'docs'", specifier = ">=2.1.1" },
+    { name = "tifffile", specifier = ">=2023.7" },
 ]
 provides-extras = ["docs", "elasticsearch", "elasticsearch-async", "extra", "mongo", "opensearch", "opensearch-async", "test"]
 

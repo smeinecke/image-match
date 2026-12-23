@@ -31,6 +31,7 @@ dependencies = [
     "numpy>=1.24",
     "Pillow>=10.0",
     "scikit-image>=0.22",
+    "tifffile>=2023.7",
 ]
 
 [project.optional-dependencies]
@@ -59,7 +60,8 @@ opensearch-async = [
     "opensearch-py[async]>=2.4",
 ]
 mongo = [
-    "pymongo>=4.0",
+    # PyMongo 4.18+ requires MongoDB 4.4+, the documented server minimum.
+    "pymongo>=4.18",
 ]
 extra = [
     "cairosvg>=2.0,<3",
@@ -98,6 +100,7 @@ packages = ["src/image_match"]
 [tool.pytest.ini_options]
 addopts = "--strict-markers"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 norecursedirs = [".*", "*.egg", "*.egg-info", "env*", "devenv*", "docs"]
 markers = [
@@ -168,10 +171,7 @@ mutate_only_covered_lines = true
 #  - help=/description=/formatter_class: argparse metadata text
 #  - bare print(...) lines: CLI progress reporting
 #  - cast(...): typing.cast is a runtime no-op
-#  - rec.pop("path"/"metadata", ...): dead defensive code — only simple_word_*
-#    keys enter the query's should-clause anyway
-#  - 'if png else': falsy png -> Image.open raises -> same CorruptImageError path
-#  - asarray(img, dtype=np.uint8): PIL image is already uint8 after convert("RGB")
+#  - 'if png else': falsy png cannot be decoded, so both paths reject the SVG
 #  - norm(vec, axis=0): vec is guaranteed 1-D so every axis mutation is a no-op
 do_not_mutate_patterns = [
     'handle_mpo',
@@ -180,11 +180,8 @@ do_not_mutate_patterns = [
     'formatter_class',
     '^\s*print\(',
     'cast\(',
-    'pop\("path"',
-    'pop\("metadata"',
     'if png else',
-    'asarray\(img',
     'norm\(vec, axis=0\)',
 ]
 # conftest stages test images from the committed docs images
-also_copy = ["docs/source/_images/"]
+also_copy = ["docs/source/", "README.md"]

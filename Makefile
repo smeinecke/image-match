@@ -23,16 +23,16 @@ fix: reformat-ruff fix-ruff
 	@echo "Updated code."
 
 test:
-	uv run pytest tests -m "not integration"
+	uv run --all-extras pytest tests -m "not integration"
 
 test-cov:
-	uv run pytest tests -m "not integration" --cov=image_match --cov-report=xml --cov-report=term-missing
+	uv run --all-extras pytest tests -m "not integration" --cov=image_match --cov-report=xml --cov-report=term-missing
 
 test-integration:
-	uv run pytest tests -v -m integration --timeout=120
+	uv run --all-extras pytest tests -v -m integration --timeout=120
 
 test-all: test-cov
-	uv run pytest tests -v -m integration --timeout=120
+	uv run --all-extras pytest tests -v -m integration --timeout=120
 
 # Integration test helpers
 db-up:
@@ -57,7 +57,7 @@ db-down:
 	docker compose down
 
 test-integration-local: db-up
-	uv run pytest tests -v -m integration --timeout=120; status=$$?; $(MAKE) db-down; exit $$status
+	uv run --all-extras pytest tests -v -m integration --timeout=120; status=$$?; $(MAKE) db-down; exit $$status
 
 vulture:
 	uv run vulture . --exclude .venv,tests,docs,mutants --make-whitelist
@@ -79,7 +79,7 @@ docs:
 
 # Mutation testing (mutmut). Runs the non-integration suite per mutant.
 mutation:
-	uv run mutmut run && uv run mutmut results
+	uv run --all-extras mutmut run && uv run --all-extras mutmut results
 
 # Validate the code (format + check)
 validate: format check complexity bandit pyright vulture
