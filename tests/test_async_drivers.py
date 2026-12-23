@@ -90,7 +90,7 @@ async def test_duplicate_removal(ases):
 
 async def test_add_images_bulk_and_delete_image(ases):
     """async_bulk insert + delete_image removes every copy of a path."""
-    n = await ases.add_images(["test1.jpg", "test2.jpg", "test_diff.jpg"], metadata={"batch": "bulk"}, refresh_after=True)
+    n = await ases.add_images(["test1.jpg", "test2.jpg", "test_diff.jpg"], metadata={"batch": "bulk"}, n_threads=2, chunk_size=2, refresh_after=True)
     assert n == 3
 
     r = await ases.search_image("test1.jpg")
@@ -108,6 +108,20 @@ async def test_add_images_bulk_and_delete_image(ases):
     await asyncio.sleep(1)
     r = await ases.search_image("test1.jpg")
     assert [hit["path"] for hit in r] == ["test2.jpg"]
+
+
+async def test_add_images_metadata_list_parallel_and_chunked(ases):
+    """Per-image metadata stays aligned when async bulk generation is parallel and chunked."""
+    paths = ["test1.jpg", "test2.jpg", "test_diff.jpg"]
+    metadata = [{"batch": "first"}, {"batch": "second"}, None]
+    n = await ases.add_images(paths, metadata=metadata, n_threads=2, chunk_size=2, refresh_after=True)
+    assert n == 3
+
+    r = await ases.search_image("test1.jpg")
+    by_path = {hit["path"]: hit for hit in r}
+    assert by_path["test1.jpg"]["metadata"] == {"batch": "first"}
+    assert by_path["test2.jpg"]["metadata"] == {"batch": "second"}
+    assert by_path["test_diff.jpg"]["metadata"] is None
 
 
 async def test_all_orientations(ases):

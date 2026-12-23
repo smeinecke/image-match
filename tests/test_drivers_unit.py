@@ -47,6 +47,19 @@ def test_make_record_no_metadata():
     assert "metadata" not in rec
 
 
+def test_make_record_partial_and_record_are_picklable():
+    """The documented multiprocessing bulk-ingestion pattern must pickle cleanly."""
+    import pickle
+    from functools import partial
+
+    d = _StubDriver()
+    fn = pickle.loads(pickle.dumps(partial(make_record, gis=d.gis, k=d.k, N=d.N)))
+    rec = fn("test.jpg")
+    assert pickle.loads(pickle.dumps(rec)) == rec
+    assert isinstance(rec["signature"], list)
+    assert all(type(value) is int for key, value in rec.items() if key.startswith("simple_word_"))
+
+
 def test_get_words_overlapping():
     words = get_words(np.arange(10, dtype=np.int8), k=4, N=5)
     assert words.shape == (5, 4)

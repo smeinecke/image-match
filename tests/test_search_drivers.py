@@ -45,6 +45,16 @@ def test_index_refresh(ses):
     assert len(r) == 1
 
 
+def test_add_image_pathlike(ses):
+    """PathLike inputs are stored under their normalized string path."""
+    from pathlib import Path
+
+    ses.add_image(Path("test1.jpg"), refresh_after=True)
+    r = ses.search_image("test1.jpg")
+    assert len(r) == 1
+    assert r[0]["path"] == "test1.jpg"
+
+
 def test_add_image_as_bytestream(ses):
     with open("test1.jpg", "rb") as f:
         ses.add_image("bytestream_test", img=f.read(), bytestream=True)
@@ -133,11 +143,14 @@ def test_lookup_with_filter_by_metadata(ses):
 
 
 def test_all_orientations(ses):
+    import numpy as np
+    from PIL import ImageOps
+
     im = Image.open("test1.jpg")
     im.rotate(90, expand=True).save("rotated_test1.jpg")
 
     ses.add_image("test1.jpg", refresh_after=True)
-    r = ses.search_image("rotated_test1.jpg", all_orientations=True)
+    r = ses.search_image("rotated_test1.jpg", all_orientations=True, n_threads=2)
     assert len(r) == 1
     assert r[0]["path"] == "test1.jpg"
     assert r[0]["dist"] < 0.1  # some error from rotation
@@ -146,6 +159,15 @@ def test_all_orientations(ses):
         r = ses.search_image(f.read(), bytestream=True, all_orientations=True)
         assert len(r) == 1
         assert r[0]["dist"] < 0.1  # some error from rotation
+
+    # Mirrors and color inversions are advertised all_orientations modes too.
+    # Passing arrays avoids JPEG recompression noise, so the inverse transform
+    # should reproduce the stored signature almost exactly.
+    for transformed in (np.array(ImageOps.mirror(im)), np.array(ImageOps.invert(im.convert("RGB")))):
+        r = ses.search_image(transformed, all_orientations=True)
+        assert len(r) == 1
+        assert r[0]["path"] == "test1.jpg"
+        assert r[0]["dist"] < 0.05
 
 
 def test_duplicate(ses):
@@ -182,7 +204,7 @@ def test_duplicate_removal_with_limit(ses):
 
 def test_add_images_bulk_and_delete_image(ses):
     """Bulk-insert several images, search, then remove one entirely."""
-    n = ses.add_images(["test1.jpg", "test2.jpg", "test_diff.jpg"], metadata={"batch": "bulk"}, chunk_size=2, refresh_after=True)
+    n = ses.add_images(["test1.jpg", "test2.jpg", "test_diff.jpg"], metadata={"batch": "bulk"}, n_threads=2, chunk_size=2, refresh_after=True)
     assert n == 3
 
     r = ses.search_image("test1.jpg")
@@ -202,6 +224,30 @@ def test_add_images_bulk_and_delete_image(ses):
     sleep(1)
     r = ses.search_image("test1.jpg")
     assert [hit["path"] for hit in r] == ["test2.jpg"]
+
+
+def test_constructor_cutoff_and_size(backend, index_name, requires_download):
+    """Constructor-level cutoff and candidate-size options work end to end."""
+    strict = backend.driver(backend.client, index=index_name, distance_cutoff=0.01)
+    strict.add_image("test2.jpg", refresh_after=True)
+    assert strict.search_image("test1.jpg") == []
+
+    limited = backend.driver(backend.client, index=index_name, size=1)
+    limited.add_image("test1.jpg")
+    limited.add_image("test_diff.jpg", refresh_after=True)
+    limited_hits = limited.search_image("test1.jpg")
+    assert len(limited_hits) == 1
+    assert limited_hits[0]["path"] == "test1.jpg"
+
+
+def test_insert_records_accepts_pregenerated_records(ses):
+    """The documented process-pool handoff inserts valid records end to end."""
+    from image_match.signature_database_base import make_record
+
+    rec = make_record("external_test1", ses.gis, ses.k, ses.N, img="test1.jpg")
+    assert ses.insert_records([rec], refresh_after=True) == 1
+    r = ses.search_image("test1.jpg")
+    assert any(hit["path"] == "external_test1" and hit["dist"] == 0.0 for hit in r)
 
 
 def test_pre_filter_list(ses):
@@ -288,3 +334,15 @@ def test_add_images_bytestream_inputs_and_aliases(ses):
     assert ses.add_images([arr], refresh_after=True) == 1
     r = ses.search_image(arr)
     assert any(hit["path"].startswith("sha256:") and hit["dist"] == 0.0 for hit in r)
+
+
+def test_delete_image_with_limit(ses):
+    """delete_image honors the same candidate scan limit as delete_duplicates."""
+    for i in range(3):
+        ses.add_image("test1.jpg", refresh_after=(i == 2))
+
+    assert ses.delete_image("test1.jpg", limit=2) == 2
+    sleep(1)
+    r = ses.search_image("test1.jpg")
+    assert len(r) == 1
+    assert r[0]["path"] == "test1.jpg"

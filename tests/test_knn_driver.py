@@ -170,3 +170,19 @@ async def test_async_concurrent_searches(asknn):
     r1, r2 = await asyncio.gather(asknn.search_image("test1.jpg"), asknn.search_image("test_diff.jpg"))
     assert r1[0]["path"] == "test1.jpg"
     assert r2[0]["path"] == "test_diff.jpg"
+
+
+def test_constructor_cutoff_and_size(sknn, os_backend):
+    """Constructor-level cutoff and ANN candidate-count options work end to end."""
+    from image_match.opensearch_knn_driver import SignatureOpenSearchKNN
+
+    strict = SignatureOpenSearchKNN(os_backend.client, index=sknn.index, distance_cutoff=0.01)
+    strict.add_image("test2.jpg", refresh_after=True)
+    assert strict.search_image("test1.jpg") == []
+
+    limited = SignatureOpenSearchKNN(os_backend.client, index=sknn.index, size=1)
+    limited.add_image("test1.jpg")
+    limited.add_image("test_diff.jpg", refresh_after=True)
+    limited_hits = limited.search_image("test1.jpg")
+    assert len(limited_hits) == 1
+    assert limited_hits[0]["path"] == "test1.jpg"
