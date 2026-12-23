@@ -17,6 +17,7 @@ pytestmark = pytest.mark.integration
 def collection():
     client = MongoClient(serverSelectionTimeoutMS=2000)
     coll = client.images.test_images
+    coll.drop()  # remove leftovers from interrupted prior runs
     yield coll
     coll.drop()
     client.close()
@@ -123,6 +124,10 @@ def test_lookup_with_filter_by_metadata(ses):
     r = ses.search_image("test1.jpg", pre_filter={"metadata.tenant_id": "bar-3"})
     assert len(r) == 0
 
+    r = ses.search_image("test1.jpg", pre_filter=[{"metadata.tenant_id": "foo"}])
+    assert len(r) == 1
+    assert r[0]["metadata"] == metadata
+
 
 def test_all_orientations(ses):
     im = Image.open("test1.jpg")
@@ -157,6 +162,23 @@ def test_distance_consistency(ses):
     assert len(r) == 2
     assert r[0]["dist"] == 0.0
     assert r[-1]["dist"] == 0.42412912927363733
+
+
+def test_word_indexes_created_despite_unrelated_index(collection, requires_download):
+    """An application index such as path must not suppress automatic word indexing."""
+    collection.create_index("path")
+    driver = SignatureMongo(collection)
+    driver.add_image("test1.jpg")
+
+    indexes = collection.index_information()
+    word_indexes = [spec for spec in indexes.values() if spec.get("key") == [("$**", 1)]]
+    assert len(word_indexes) == 1
+    projection = word_indexes[0]["wildcardProjection"]
+    assert {f"simple_word_{i}" for i in range(63)} <= set(projection)
+
+    # 63 separate word indexes would hit MongoDB's 64-index limit and keep
+    # dozens of files open per collection; the wildcard layout stays small.
+    assert len(indexes) == 3  # _id, path, and the wildcard word index
 
 
 def test_parallel_words(ses):
