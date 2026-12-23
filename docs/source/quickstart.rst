@@ -31,7 +31,7 @@ Index and search
 
     ses = SignatureOpenSearch(OpenSearch("http://localhost:9201"))
 
-    ses.add_image("photo_a.jpg")
+    ses.add_image("photo_a.jpg", refresh_after=True)
     ses.add_image("photo_b.jpg")
     ses.add_image("https://example.org/photo_c.jpg")
 
@@ -51,14 +51,17 @@ directly instead of pre-filtering on words:
 
 .. code-block:: python
 
-    from image_match.opensearch_knn_driver import SignatureOpenSearchKNN
+    from opensearchpy import OpenSearch
+    from image_match.opensearch_knn_driver import SignatureOpenSearchKNN, knn_index_body
 
-    knn = SignatureOpenSearchKNN(OpenSearch("http://localhost:9201"), index="images_knn")
-    knn.index_collection()          # create the knn_vector index
-    knn.add_image("photo_a.jpg")
+    client = OpenSearch("http://localhost:9201")
+    client.indices.create(index="images_knn", body=knn_index_body(648))
+
+    knn = SignatureOpenSearchKNN(client, index="images_knn")
+    knn.add_image("photo_a.jpg", refresh_after=True)
     hits = knn.search_image("photo_a.jpg")
 
-Existing indexes can be migrated in place — see :doc:`migration`.
+Existing indexes can be migrated to a new k-NN index; see :doc:`migration`.
 
 No backend? Signatures only
 ---------------------------

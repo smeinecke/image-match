@@ -30,7 +30,8 @@ Now, let's store those pictures from before in the database:
     ses.add_image('https://upload.wikimedia.org/wikipedia/commons/thumb/e/ec/Mona_Lisa,_by_Leonardo_da_Vinci,_from_C2RMF_retouched.jpg/687px-Mona_Lisa,_by_Leonardo_da_Vinci,_from_C2RMF_retouched.jpg')
     ses.add_image('https://pixabay.com/static/uploads/photo/2012/11/28/08/56/mona-lisa-67506_960_720.jpg')
     ses.add_image('https://upload.wikimedia.org/wikipedia/commons/e/e0/Caravaggio_-_Cena_in_Emmaus.jpg')
-    ses.add_image('https://c2.staticflickr.com/8/7158/6814444991_08d82de57e_z.jpg')
+    ses.add_image('https://c2.staticflickr.com/8/7158/6814444991_08d82de57e_z.jpg',
+                  refresh_after=True)
 
 Now let's search for one of those Mona Lisas:
 
@@ -172,7 +173,8 @@ Let's add one of the images again, with some extra data:
 
 .. code-block:: python
 
-    ses.add_image('https://c2.staticflickr.com/8/7158/6814444991_08d82de57e_z.jpg', metadata={'things': 'stuff!'})
+    ses.add_image('https://c2.staticflickr.com/8/7158/6814444991_08d82de57e_z.jpg',
+                  metadata={'things': 'stuff!'}, refresh_after=True)
 
 In general, any JSON-like data should work with ``metadata=``. Now we can search for the image:
 

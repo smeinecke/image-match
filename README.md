@@ -48,7 +48,7 @@ from image_match.opensearch_driver import SignatureOpenSearch
 
 ses = SignatureOpenSearch(OpenSearch("http://localhost:9201"))
 
-ses.add_image("photo_a.jpg")
+ses.add_image("photo_a.jpg", refresh_after=True)
 ses.add_image("https://example.org/photo_b.jpg")
 
 hits = ses.search_image("photo_a.jpg")

@@ -172,6 +172,7 @@ as possible.  To write your own database backend, you can inherit from the
         def insert_single_record(self, rec):
             # if your database driver or instance can accept a dict as input,
             # this should be very simple
+            ...
     
         # ...
 
