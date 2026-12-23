@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
-from .test_drivers_unit import _async_es, _es_hits, _rec
+from .test_drivers_unit import _assert_utc_timestamp, _async_es, _es_hits, _rec
 
 # --- OpenSearch k-NN driver ------------------------------------------------
 
@@ -82,7 +82,11 @@ def test_knn_insert_and_delete_duplicates():
     call = client.index.call_args
     assert call.kwargs["body"] is rec
     assert call.kwargs["params"]["refresh"] == "true"
-    assert "timestamp" in rec
+    _assert_utc_timestamp(rec)
+
+    client.index.reset_mock()
+    ses.insert_single_record(_rec(), refresh_after=False)
+    assert client.index.call_args.kwargs["params"]["refresh"] == "false"
 
     client.search.return_value = {"hits": {"hits": [{"_id": "keep", "_source": {"path": "p"}}, {"_id": "del", "_source": {"path": "p"}}]}}
     ses.delete_duplicates("p")
@@ -105,7 +109,8 @@ async def test_async_knn_search_and_insert():
     assert r[0]["dist"] == 0.0
     call = client.search.await_args
     assert call.kwargs["body"]["query"]["knn"]["signature"]["k"] == 5
-    assert call.kwargs["params"]["request_timeout"] == 10.0
+    assert call.kwargs["body"]["timeout"] == "10s"
+    assert call.kwargs["params"] == {}
 
 
 async def test_async_knn_search_image_gathers_orientations():
@@ -125,13 +130,11 @@ async def test_async_knn_search_image_gathers_orientations():
 
 
 def _load_migration_tool():
-    import importlib.util
-    from pathlib import Path
+    # imported as a package module so mutmut's coverage-based test mapping
+    # associates these tests with tools/migrate_to_knn.py
+    import tools.migrate_to_knn
 
-    spec = importlib.util.spec_from_file_location("migrate_to_knn", Path(__file__).parent.parent / "tools" / "migrate_to_knn.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return tools.migrate_to_knn
 
 
 def test_migrate_index_copies_and_validates():
@@ -142,6 +145,8 @@ def test_migrate_index_copies_and_validates():
 
     source = MagicMock()
     source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"src": {}}
     target = MagicMock()
     target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
     target.indices.exists.return_value = False
@@ -165,10 +170,70 @@ def test_migrate_index_copies_and_validates():
     finally:
         mod._helpers_for = orig
 
-    assert stats == {"scanned": 2, "indexed": 1, "skipped": 1}
+    assert stats == {"scanned": 2, "indexed": 1, "skipped": 1, "invalid": 1, "already_existing": 0}
     assert captured["actions"][0]["_id"] == "1"
     target.indices.create.assert_called_once()
     assert target.indices.create.call_args.kwargs["index"] == "dst"
+
+
+def test_migrate_index_rejects_same_physical_index():
+    """The copy tool must not mistake an index for its own migration target."""
+    mod = _load_migration_tool()
+    client = MagicMock()
+    client.info.return_value = {
+        "cluster_uuid": "same-cluster",
+        "version": {"distribution": "opensearch", "number": "2.19.0"},
+    }
+    with pytest.raises(ValueError, match="same index"):
+        mod.migrate_index(client, client, "images", "images")
+
+    other = MagicMock()
+    other.info.return_value = client.info.return_value
+    with pytest.raises(ValueError, match="same index"):
+        mod.migrate_index(client, other, "images", "images")
+
+
+def test_migrate_index_rejects_alias_to_same_physical_index():
+    """Aliases must not bypass destructive same-index protection."""
+    mod = _load_migration_tool()
+    info = {
+        "cluster_uuid": "same-cluster",
+        "version": {"distribution": "opensearch", "number": "2.19.0"},
+    }
+    source = MagicMock()
+    source.info.return_value = info
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"physical-images": {}}
+    target = MagicMock()
+    target.info.return_value = info
+    target.indices.exists.return_value = True
+    target.indices.get.return_value = {"physical-images": {}}
+
+    assert mod._same_physical_index(source, target, "source-alias", "target-alias")
+    with pytest.raises(ValueError, match="same index"):
+        mod.migrate_index(source, target, "source-alias", "target-alias")
+
+    target.indices.get.return_value = {"other-index": {}}
+    assert not mod._same_physical_index(source, target, "source-alias", "target-alias")
+
+
+def test_migrate_index_rejects_multi_index_aliases():
+    """A supposedly single index alias must not collapse same-id documents from several backing indexes."""
+    mod = _load_migration_tool()
+    info = {
+        "cluster_uuid": "same-cluster",
+        "version": {"distribution": "opensearch", "number": "2.19.0"},
+    }
+    source = MagicMock()
+    source.info.return_value = info
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"images-a": {}, "images-b": {}}
+    target = MagicMock()
+    target.info.return_value = info
+    target.indices.exists.return_value = False
+
+    with pytest.raises(ValueError, match="exactly one"):
+        mod.migrate_index(source, target, "source-alias", "target-index")
 
 
 def test_detect_server_parses_major_version():
@@ -184,11 +249,13 @@ def test_detect_server_parses_major_version():
     assert mod.detect_server(client) == ("elasticsearch", None)
 
 
-def test_migrate_index_rejects_nmslib_on_opensearch3():
+def test_migrate_index_rejects_nmslib_on_opensearch3(monkeypatch):
     mod = _load_migration_tool()
 
     source = MagicMock()
     source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"src": {}}
     target = MagicMock()
     target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
     target.indices.exists.return_value = False
@@ -200,7 +267,7 @@ def test_migrate_index_rejects_nmslib_on_opensearch3():
 
     # nmslib is still allowed when the target is OpenSearch 2
     target.info.return_value = {"version": {"distribution": "opensearch", "number": "2.19.0"}}
-    mod._helpers_for = lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, []))
+    monkeypatch.setattr(mod, "_helpers_for", lambda c: (lambda *a, **k: iter([]), lambda c, a: (0, [])))
     mod.migrate_index(source, target, "src", "dst", engine="nmslib")
     target.indices.create.assert_called_once()
 
@@ -210,6 +277,8 @@ def test_migrate_index_rejects_faiss_cosinesimil_on_opensearch3(monkeypatch):
 
     source = MagicMock()
     source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"src": {}}
     target = MagicMock()
     target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
     target.indices.exists.return_value = False
@@ -238,9 +307,12 @@ def test_migrate_index_rejects_existing_faiss_cosinesimil_target_on_opensearch3(
 
     source = MagicMock()
     source.__class__ = type("FakeES", (), {"__module__": "elasticsearch.client"})
+    source.indices.exists.return_value = True
+    source.indices.get.return_value = {"src": {}}
     target = MagicMock()
     target.__class__ = type("FakeOS", (), {"__module__": "opensearchpy.client"})
     target.indices.exists.return_value = True
+    target.indices.get.return_value = {"dst": {}}
     target.info.return_value = {"version": {"distribution": "opensearch", "number": "3.0.0"}}
     target.indices.get_mapping.return_value = {
         "dst": {

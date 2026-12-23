@@ -214,7 +214,7 @@ def test_add_images_bulk_and_delete_image(ses):
 
     assert ses.delete_image("test_diff.jpg") == 1
     sleep(1)
-    # remix is close enough to match the Mona Lisas — only its own record is gone
+    # remix is close enough to match the Mona Lisas - only its own record is gone
     r = ses.search_image("test_diff.jpg")
     assert all(hit["path"] != "test_diff.jpg" for hit in r)
 
@@ -334,6 +334,24 @@ def test_add_images_bytestream_inputs_and_aliases(ses):
     assert ses.add_images([arr], refresh_after=True) == 1
     r = ses.search_image(arr)
     assert any(hit["path"].startswith("sha256:") and hit["dist"] == 0.0 for hit in r)
+
+
+def test_delete_image_tokenless_path_dynamic_mapping(backend, requires_download):
+    """Tokenless identifiers are deletable on dynamically mapped indexes.
+
+    The quickstart relies on dynamic mappings. A punctuation-only path produces
+    no text tokens, so a match-only candidate query cannot find it; the exact
+    keyword subfield must be included in the candidate query.
+    """
+    name = random_index_name("test_dynamic_delete")
+    backend.client.indices.create(index=name)
+    try:
+        driver = backend.driver(backend.client, index=name)
+        driver.add_image("!!!", img="test1.jpg", refresh_after=True)
+        assert driver.delete_image("!!!") == 1
+    finally:
+        with suppress(backend.exc.NotFoundError):
+            backend.client.indices.delete(index=name)
 
 
 def test_delete_image_with_limit(ses):

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol, override
 
 import numpy as np
@@ -41,7 +41,7 @@ class SignatureES[ClientT: SearchClient](SignatureDatabaseBase):
         Args:
             es (elasticsearch): an instance of the elasticsearch python driver
             index (Optional[string]): a name for the Elasticsearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an Elasticsearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an Elasticsearch duration (default '10s')
             size (Optional[int]): maximum number of Elasticsearch results (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
                 scanned per delete_duplicates call (default 10000)
@@ -94,7 +94,7 @@ class SignatureES[ClientT: SearchClient](SignatureDatabaseBase):
 
         """
         body = build_word_query(rec, pre_filter, self.minimum_should_match, self.use_filter_context)
-        signature = rec.pop("signature")
+        signature = rec["signature"]
 
         res = self._search(body)["hits"]["hits"]
 
@@ -118,7 +118,7 @@ class SignatureES[ClientT: SearchClient](SignatureDatabaseBase):
                 making the record searchable immediately (default False)
 
         """
-        rec["timestamp"] = datetime.now()
+        rec["timestamp"] = datetime.now(UTC)
         self.es.index(index=self.index, document=rec, refresh=refresh_after)
 
     def delete_duplicates(self, path: str, limit: int | None = None) -> None:
@@ -173,13 +173,13 @@ class SignatureES[ClientT: SearchClient](SignatureDatabaseBase):
 
         """
         for rec in records:
-            rec["timestamp"] = datetime.now()
+            rec["timestamp"] = datetime.now(UTC)
         ok, _ = helpers_module(self.es).bulk(self.es, [{"_index": self.index, "_source": rec} for rec in records], refresh=refresh_after, **kwargs)
         return ok
 
     def _path_hits(self, path: str, limit: int) -> list[dict[str, Any]]:
-        """Search for documents whose path field fuzzy-matches `path`."""
-        return self.es.search(body={"query": {"match": {"path": path}}}, index=self.index, size=limit)["hits"]["hits"]
+        """Search for exact or fuzzy path candidates before client-side filtering."""
+        return self.es.search(body=build_path_query(path), index=self.index, size=limit)["hits"]["hits"]
 
 
 def build_word_query(
@@ -190,8 +190,8 @@ def build_word_query(
 ) -> dict[str, Any]:
     """Build the bool/should term query over a record's simple_word_* fields.
 
-    Removes 'path' and 'metadata' from rec; the caller pops 'signature'.
-    Stray stored fields (e.g. timestamp) must not leak into the query.
+    Only simple_word_* fields become query clauses, so stray stored fields
+    (path, metadata, timestamp, signature) do not leak into the query.
 
     Args:
         rec: an image record in the format returned by make_record
@@ -201,9 +201,6 @@ def build_word_query(
             skipping scoring entirely (the returned _score is then constant)
 
     """
-    rec.pop("path", None)
-    rec.pop("metadata", None)
-
     should = [{"term": {word: rec[word]}} for word in rec if word.startswith("simple_word_")]
     body: dict[str, Any] = {"_source": {"excludes": ["simple_word_*"]}}
     if not should:
@@ -226,10 +223,21 @@ def build_word_query(
     return body
 
 
+def build_path_query(path: str) -> dict[str, Any]:
+    """Build the candidate query used before exact client-side path filtering.
+
+    Dynamically mapped string fields are text with a keyword subfield. The term
+    clause finds exact values that produce no text tokens (for example
+    punctuation-only identifiers); the match clause keeps compatibility with
+    text-only custom mappings and supplies broader fuzzy candidates.
+    """
+    return {"query": {"bool": {"should": [{"term": {"path.keyword": path}}, {"match": {"path": path}}], "minimum_should_match": 1}}}
+
+
 def exact_path_ids(hits: list[dict[str, Any]], path: str) -> list[Any]:
     """Return _ids of hits whose stored path exactly equals `path`.
 
-    The `match` query on path is fuzzy, so callers filter to exact matches.
+    The candidate query can be fuzzy, so callers filter to exact matches.
     """
     return [item["_id"] for item in hits if item["_source"].get("path") == path]
 
@@ -245,7 +253,7 @@ def helpers_module(client: Any) -> Any:
     elasticsearch-py and opensearch-py both expose bulk/async_bulk/scan at
     helpers top level; importing lazily keeps the backend extras optional.
     """
-    if type(client).__module__.startswith("opensearchpy"):
+    if any(cls.__module__.startswith("opensearchpy") for cls in type(client).__mro__):
         from opensearchpy import helpers
     else:
         from elasticsearch import helpers

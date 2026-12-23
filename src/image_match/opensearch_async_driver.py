@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, override
 
 from .elasticsearch_async_driver import AsyncSignatureES
-from .opensearch_driver import _index_kwargs, _search_params
+from .opensearch_driver import _index_kwargs, _search_params, _with_query_timeout
 
 if TYPE_CHECKING:
     from opensearchpy import AsyncOpenSearch
@@ -14,8 +14,9 @@ class AsyncSignatureOpenSearch(AsyncSignatureES["AsyncOpenSearch"]):
 
     Shares the record format and query DSL with AsyncSignatureES. Differs
     only in the opensearch-py client API: index() takes a 'body' parameter,
-    refresh is a params string, and 'timeout'/'size' go through params
-    because opensearch-py reserves those kwargs.
+    refresh is a params string, 'size' goes through params, and the
+    query timeout is carried in the search body because opensearch-py
+    reserves timeout kwargs for transport timeouts.
 
     Requires the 'opensearch-async' extra:
         pip install image-match2[opensearch-async]
@@ -47,7 +48,7 @@ class AsyncSignatureOpenSearch(AsyncSignatureES["AsyncOpenSearch"]):
         Args:
             es (opensearchpy.AsyncOpenSearch): an async opensearch-py client instance
             index (Optional[string]): a name for the OpenSearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an OpenSearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an OpenSearch duration (default '10s')
             size (Optional[int]): maximum number of OpenSearch results (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
                 scanned per delete_duplicates call (default 10000)
@@ -64,12 +65,12 @@ class AsyncSignatureOpenSearch(AsyncSignatureES["AsyncOpenSearch"]):
         """
         super().__init__(
             es,
-            index=index,
-            timeout=timeout,
-            size=size,
-            delete_duplicates_limit=delete_duplicates_limit,
-            minimum_should_match=minimum_should_match,
-            use_filter_context=use_filter_context,
+            index,
+            timeout,
+            size,
+            delete_duplicates_limit,
+            minimum_should_match,
+            use_filter_context,
             *args,
             **kwargs,
         )
@@ -78,8 +79,8 @@ class AsyncSignatureOpenSearch(AsyncSignatureES["AsyncOpenSearch"]):
     async def _search(self, body: dict[str, Any]) -> Any:
         return await self.es.search(
             index=self.index,
-            body=body,
-            params=_search_params(self.timeout, self.size),
+            body=_with_query_timeout(body, self.timeout),
+            params=_search_params(self.size),
         )
 
     @override

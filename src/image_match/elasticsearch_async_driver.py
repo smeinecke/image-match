@@ -1,13 +1,13 @@
 # pyright: reportIncompatibleMethodOverride=false
 # This module intentionally re-declares the synchronous driver API as
-# coroutines — async variants are not LSP-substitutable by design.
+# coroutines - async variants are not LSP-substitutable by design.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, override
 
-from .elasticsearch_driver import SearchClient, build_word_query, duplicate_ids, exact_path_ids, format_hits, helpers_module
+from .elasticsearch_driver import SearchClient, build_path_query, build_word_query, duplicate_ids, exact_path_ids, format_hits, helpers_module
 from .signature_database_base import ImageInput, PreFilter, SignatureDatabaseBase, _normalize_imgs, _normalize_metadata, dedupe_results, make_record
 
 
@@ -55,7 +55,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
         Args:
             es (elasticsearch.AsyncElasticsearch): an async elasticsearch client instance
             index (Optional[string]): a name for the Elasticsearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an Elasticsearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an Elasticsearch duration (default '10s')
             size (Optional[int]): maximum number of Elasticsearch results (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
                 scanned per delete_duplicates call (default 10000)
@@ -98,7 +98,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
 
         """
         body = build_word_query(rec, pre_filter, self.minimum_should_match, self.use_filter_context)
-        signature = rec.pop("signature")
+        signature = rec["signature"]
 
         res = (await self._search(body))["hits"]["hits"]
 
@@ -114,7 +114,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
                 making the record searchable immediately (default False)
 
         """
-        rec["timestamp"] = datetime.now()
+        rec["timestamp"] = datetime.now(UTC)
         await self.es.index(index=self.index, document=rec, refresh=refresh_after)
 
     @override
@@ -197,7 +197,7 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
                 images[start : start + chunk_size],
             )
             chunk_kwargs = dict(kwargs)
-            if start + chunk_size < len(paths):
+            if start + chunk_size < len(paths) and chunk_kwargs.get("refresh_after"):
                 chunk_kwargs["refresh_after"] = False  # refresh once, on the last chunk
             total += await self.insert_records(records, **chunk_kwargs)
         return total
@@ -217,13 +217,19 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
 
         """
         for rec in records:
-            rec["timestamp"] = datetime.now()
+            rec["timestamp"] = datetime.now(UTC)
         ok, _ = await helpers_module(self.es).async_bulk(self.es, [{"_index": self.index, "_source": rec} for rec in records], refresh=refresh_after, **kwargs)
         return ok
 
     @override
     async def search_image(
-        self, path: ImageInput, all_orientations: bool = False, bytestream: bool = False, pre_filter: PreFilter = None, **kwargs: Any
+        self,
+        path: ImageInput,
+        all_orientations: bool = False,
+        bytestream: bool = False,
+        pre_filter: PreFilter = None,
+        n_threads: int | None = None,
+        **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Search for matches.
 
@@ -238,17 +244,46 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
             bytestream (Optional[boolean]): will the image be passed as raw bytes? (default False)
             pre_filter (Optional[dict]): filters list before applying the matching algorithm
                 (default None)
+            n_threads (Optional[int]): maximum concurrent orientation queries;
+                None runs all orientations concurrently (default None)
             **kwargs: Arbitrary keyword arguments to pass to search_single_record
 
         Returns:
             a formatted list of dicts representing unique matches, sorted by dist
 
         """
+        if n_threads is not None and n_threads < 1:
+            raise ValueError("n_threads must be at least 1")
+
         records = await asyncio.to_thread(self._orientation_records, path, all_orientations, bytestream)
 
-        # run all orientation queries concurrently — with all_orientations=True
+        async def run_query(rec: dict[str, Any]) -> list[dict[str, Any]]:
+            return await self.search_single_record(rec, pre_filter=pre_filter, **kwargs)
+
+        if n_threads is not None:
+            semaphore = asyncio.Semaphore(n_threads)
+
+            async def run_limited_query(rec: dict[str, Any]) -> list[dict[str, Any]]:
+                async with semaphore:
+                    return await run_query(rec)
+
+            query = run_limited_query
+        else:
+            query = run_query
+
+        # run orientation queries concurrently - with all_orientations=True
         # this collapses 16 sequential round trips into one batch
-        per_record = await asyncio.gather(*(self.search_single_record(rec, pre_filter=pre_filter, **kwargs) for rec in records))
+        queries = [asyncio.create_task(query(rec)) for rec in records]
+        try:
+            per_record = await asyncio.gather(*queries)
+        except BaseException:
+            # gather propagates the first failure without cancelling siblings.
+            # Do not leave backend requests running after this method has already
+            # raised; cancellation is the normal asyncio failure semantic here.
+            for task in queries:
+                task.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
+            raise
 
         return dedupe_results([match for matches in per_record for match in matches])
 
@@ -291,5 +326,5 @@ class AsyncSignatureES[ClientT: SearchClient](SignatureDatabaseBase):
         return len(ids)
 
     async def _path_hits(self, path: str, limit: int) -> list[dict[str, Any]]:
-        """Search for documents whose path field fuzzy-matches `path`."""
-        return (await self.es.search(body={"query": {"match": {"path": path}}}, index=self.index, size=limit))["hits"]["hits"]
+        """Search for exact or fuzzy path candidates before client-side filtering."""
+        return (await self.es.search(body=build_path_query(path), index=self.index, size=limit))["hits"]["hits"]

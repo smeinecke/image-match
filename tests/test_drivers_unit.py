@@ -24,6 +24,11 @@ def _rec(path="img.jpg", n_words=5):
     return rec
 
 
+def _assert_utc_timestamp(rec):
+    assert rec["timestamp"].tzinfo is not None
+    assert rec["timestamp"].utcoffset().total_seconds() == 0
+
+
 # --- signature_database_base helpers --------------------------------------
 
 
@@ -37,7 +42,7 @@ def test_make_record_structure():
     assert sum(1 for k in rec if k.startswith("simple_word_")) == 63
     assert "simple_word_0" in rec
     assert isinstance(rec["simple_word_0"], int)
-    assert rec["simple_word_0"] >= 0  # base-5 encoded words are non-negative
+    assert rec["simple_word_0"] >= 0  # base-3 encoded words are non-negative
 
 
 def test_make_record_no_metadata():
@@ -70,6 +75,17 @@ def test_get_words_validation():
         get_words(np.arange(4), k=10, N=2)
     with pytest.raises(ValueError, match=r"\ANumber of words cannot be more than array length\Z"):
         get_words(np.arange(4), k=1, N=10)
+
+
+def test_words_to_int_rejects_overflowing_width():
+    """Base-3 words must stay within signed 64-bit backend integers."""
+    boundary = words_to_int(np.ones((1, 39), dtype=np.int8))
+    assert boundary.tolist() == [3**39 - 1]
+    SignatureDatabaseBase(k=39)
+    with pytest.raises(ValueError, match="64-bit"):
+        words_to_int(np.ones((1, 40), dtype=np.int8))
+    with pytest.raises(ValueError, match="64-bit"):
+        SignatureDatabaseBase(k=40)
 
 
 def test_words_to_int_encoding():
@@ -113,11 +129,18 @@ def test_dedupe_results():
     res = [
         {"id": "a", "dist": 0.5},
         {"id": "b", "dist": 0.1},
-        {"id": "a", "dist": 0.4},  # dup id dropped
+        {"id": "a", "dist": 0.4},  # duplicate id keeps the best distance
     ]
     out = dedupe_results(res)
     assert [r["id"] for r in out] == ["b", "a"]
-    assert out[0]["dist"] < out[1]["dist"]
+    assert [r["dist"] for r in out] == [0.1, 0.4]
+
+
+def test_dedupe_results_keeps_first_entry_for_equal_distances():
+    """Ties remain deterministic instead of letting later duplicates overwrite."""
+    first = {"id": "a", "dist": 0.2, "metadata": {"first": True}}
+    second = {"id": "a", "dist": 0.2, "metadata": {"first": False}}
+    assert dedupe_results([first, second]) == [first]
 
 
 def test_base_init_validation():
@@ -136,16 +159,23 @@ def test_base_init_validation():
         SignatureDatabaseBase(k=0)
     with pytest.raises(ValueError, match=r"\AN should be > 0 \(got -1\)\Z"):
         SignatureDatabaseBase(N=-1)
+    with pytest.raises(ValueError, match=r"\Adistance_cutoff should not be NaN\Z"):
+        SignatureDatabaseBase(distance_cutoff=float("nan"))
+    # boundary: one word, width one, and the largest signed 64-bit-safe
+    # width are valid; zero/negative and width 40 are not
+    SignatureDatabaseBase(k=1, N=1)
+    SignatureDatabaseBase(k=39)
+    with pytest.raises(ValueError, match="k should be <= 39"):
+        SignatureDatabaseBase(k=40)
     # boundary: zero cutoff is valid (only negative is rejected)
     SignatureDatabaseBase(distance_cutoff=0.0)
 
 
 def test_base_init_signature_args_forwarded():
-    """*signature_args reach ImageSignature positionally — but 'n' is always
-    bound as a kwarg, so any positional arg currently raises TypeError.
-    Pinning that contract: a *args-drop mutant would silently succeed."""
-    with pytest.raises(TypeError):
-        SignatureDatabaseBase(16, 63, 9, (5, 95), 0.45, None)
+    """Positional signature args follow n/crop_percentiles in ImageSignature."""
+    base = SignatureDatabaseBase(16, 63, 9, (5, 95), 0.45, 5, False)
+    assert base.gis.P == 5
+    assert base.gis.diagonal_neighbors is False
     SignatureDatabaseBase(16, 63, 9, (5, 95), 0.45)  # empty args is fine
 
 
@@ -258,6 +288,14 @@ def test_add_images_bulk_delegates():
     assert all(len(r["signature"]) == 648 for r in d.inserted)
 
 
+@pytest.mark.parametrize("n_threads", [0, -1])
+def test_add_images_rejects_nonpositive_n_threads(n_threads):
+    """Bulk signature generation must validate the same thread contract as search."""
+    d = _StubDriver()
+    with pytest.raises(ValueError, match="n_threads"):
+        d.add_images(["test.jpg"], n_threads=n_threads)
+
+
 def test_add_images_threads_and_kwargs():
     """n_threads parallelizes signature gen; **kwargs reach insert_records."""
     d = _StubDriver()
@@ -267,6 +305,32 @@ def test_add_images_threads_and_kwargs():
     recs = d.insert_records.call_args.args[0]
     assert [r["path"] for r in recs] == ["test.jpg", "test2.jpg"]
     assert d.insert_records.call_args.kwargs == {"refresh_after": True}
+
+
+def test_add_images_unchunked_forwards_generation_arguments():
+    """The single-bulk path preserves metadata, bytes mode, threads, and image aliases."""
+    d = _StubDriver()
+    d._make_records = MagicMock(return_value=[])
+    d.insert_records = MagicMock(return_value=0)
+    images = [b"one", b"two"]
+
+    assert d.add_images(["a", "b"], metadata={"m": 1}, bytestream=True, n_threads=3, imgs=images) == 0
+    d._make_records.assert_called_once_with(
+        ["a", "b"],
+        [{"m": 1}, {"m": 1}],
+        bytestream=True,
+        n_threads=3,
+        imgs=images,
+    )
+
+
+def test_add_images_refresh_after_exact_final_chunk_boundary():
+    """A final chunk ending exactly at len(paths) still receives refresh_after."""
+    d = _StubDriver()
+    d.insert_records = MagicMock(side_effect=lambda recs, **kw: len(recs))
+
+    assert d.add_images(["test.jpg", "test2.jpg", "test.jpg", "test2.jpg"], chunk_size=2, refresh_after=True) == 4
+    assert [c.kwargs.get("refresh_after") for c in d.insert_records.call_args_list] == [False, True]
 
 
 def test_add_images_metadata_broadcast_and_list():
@@ -303,6 +367,14 @@ def test_add_images_chunk_size_larger_than_input():
 
     with pytest.raises(ValueError, match="chunk_size"):
         d.add_images(["test.jpg"], chunk_size=0)
+
+
+def test_add_images_chunked_does_not_inject_refresh_kwarg():
+    """Backends receive no refresh_after argument unless the caller supplied one."""
+    d = _StubDriver()
+    d.insert_records = MagicMock(side_effect=lambda recs, **kw: len(recs))
+    assert d.add_images(["test.jpg", "test2.jpg", "test.jpg"], chunk_size=2) == 3
+    assert [c.kwargs for c in d.insert_records.call_args_list] == [{}, {}]
 
 
 def test_add_images_chunked_metadata_aligned():
@@ -497,6 +569,15 @@ def test_search_image_n_threads_boundary(monkeypatch):
     assert pools == [2]  # n_threads=2 is already parallel
 
 
+@pytest.mark.parametrize("n_threads", [0, -1])
+def test_search_image_rejects_nonpositive_n_threads(monkeypatch, n_threads):
+    """Thread counts must be positive instead of silently becoming sequential."""
+    d = _StubDriver()
+    monkeypatch.setattr(d, "_orientation_records", lambda *a, **kw: [{"signature": np.zeros(648)}])
+    with pytest.raises(ValueError, match="n_threads"):
+        d.search_image("test.jpg", n_threads=n_threads)
+
+
 def test_orientation_records_rotation_order(monkeypatch):
     """The 4 rotations must be 0/90/180/270 — pin each transformed image."""
     import image_match.signature_database_base as base_mod
@@ -575,6 +656,21 @@ def test_es_search_single_record_query():
     assert all("simple_word_" in next(iter(t["term"])) for t in should)
 
 
+def test_es_search_single_record_does_not_mutate_record():
+    """Callers can reuse a pre-generated record after searching with it."""
+    import copy
+
+    from image_match.elasticsearch_driver import SignatureES
+
+    es = MagicMock()
+    es.search.return_value = _es_hits()
+    rec = _rec()
+    rec["metadata"] = {"t": "x"}
+    before = copy.deepcopy(rec)
+    SignatureES(es).search_single_record(rec)
+    assert rec == before
+
+
 def test_es_search_single_record_pre_filter():
     from image_match.elasticsearch_driver import SignatureES
 
@@ -620,6 +716,7 @@ def test_es_insert_single_record():
     ses = SignatureES(es)
     rec = _rec()
     ses.insert_single_record(rec, refresh_after=True)
+    _assert_utc_timestamp(rec)
     call = es.index.call_args
     assert call.kwargs["index"] == "images"
     assert call.kwargs["document"] is rec
@@ -701,7 +798,7 @@ def test_es_delete_duplicates_call_args():
     es.search.return_value = {"hits": {"hits": [{"_id": "a", "_source": {"path": "p"}}, {"_id": "b", "_source": {"path": "p"}}]}}
     SignatureES(es).delete_duplicates("p")
     call = es.search.call_args
-    assert call.kwargs["body"] == {"query": {"match": {"path": "p"}}}
+    assert call.kwargs["body"] == {"query": {"bool": {"should": [{"term": {"path.keyword": "p"}}, {"match": {"path": "p"}}], "minimum_should_match": 1}}}
     assert call.kwargs["index"] == "images"
     es.delete.assert_called_once_with(index="images", id="b")
 
@@ -725,6 +822,7 @@ def test_es_delete_image_removes_all_exact_matches():
     assert ses.delete_image("p") == 2
     deleted = sorted(c.kwargs["id"] for c in es.delete.call_args_list)
     assert deleted == ["a", "b"]
+    assert all(c.kwargs["index"] == "images" for c in es.delete.call_args_list)
     assert es.search.call_args.kwargs["size"] == 10000  # delete_duplicates_limit default
 
     es.delete.reset_mock()
@@ -748,6 +846,8 @@ def test_es_insert_records_bulk():
     actions = call.args[1]
     assert [a["_source"]["path"] for a in actions] == ["a.jpg", "b.jpg"]
     assert all(a["_index"] == "idx" and "timestamp" in a["_source"] for a in actions)
+    for action in actions:
+        _assert_utc_timestamp(action["_source"])
     assert call.kwargs == {"refresh": True}
 
 
@@ -760,6 +860,18 @@ def test_helpers_module_picks_by_client():
 
     assert helpers_module(es_mod.Elasticsearch("http://localhost:1")).bulk is es_mod.helpers.bulk
     assert helpers_module(os_mod.OpenSearch("http://localhost:1")).bulk is os_mod.helpers.bulk
+
+
+def test_helpers_module_handles_opensearch_client_subclass():
+    """Application-level OpenSearch subclasses must keep opensearch helpers."""
+    from image_match.elasticsearch_driver import helpers_module
+
+    os_mod = pytest.importorskip("opensearchpy", reason="opensearch extra not installed")
+
+    class InstrumentedOpenSearch(os_mod.OpenSearch):
+        pass
+
+    assert helpers_module(InstrumentedOpenSearch("http://localhost:1")).bulk is os_mod.helpers.bulk
 
 
 def test_format_hits_cutoff_boundary():
@@ -822,7 +934,7 @@ def test_build_word_query_filter_context_default_msm():
 
 
 def test_opensearch_search_uses_params():
-    from image_match.opensearch_driver import SignatureOpenSearch, _parse_duration
+    from image_match.opensearch_driver import SignatureOpenSearch
 
     client = MagicMock()
     client.search.return_value = {"hits": {"hits": []}}
@@ -831,12 +943,9 @@ def test_opensearch_search_uses_params():
 
     call = client.search.call_args
     assert call.kwargs["params"]["size"] == 55
-    assert call.kwargs["params"]["request_timeout"] == 0.5
+    assert call.kwargs["body"]["timeout"] == "500ms"
+    assert "request_timeout" not in call.kwargs["params"]
     assert "size" not in call.kwargs  # reserved kwargs must not be sent
-
-    assert _parse_duration("10s") == 10.0
-    assert _parse_duration("1m") == 60.0
-    assert _parse_duration("250") == 250.0
 
 
 def test_opensearch_insert_body_and_refresh():
@@ -849,7 +958,11 @@ def test_opensearch_insert_body_and_refresh():
     call = client.index.call_args
     assert call.kwargs["body"] is rec
     assert call.kwargs["params"]["refresh"] == "true"
-    assert "timestamp" in rec
+    _assert_utc_timestamp(rec)
+
+    client.index.reset_mock()
+    ses.insert_single_record(_rec(), refresh_after=False)
+    assert client.index.call_args.kwargs["params"]["refresh"] == "false"
 
 
 def test_opensearch_ctor_passthrough():
@@ -871,25 +984,13 @@ def test_opensearch_ctor_passthrough():
 
 
 def test_opensearch_args_kwargs_passthrough():
-    """**kwargs must reach SignatureDatabaseBase; positional *args collide with
-    the kwarg-bound SignatureES params — pinning the TypeError kills *args drops."""
+    """Positional and keyword signature parameters must reach the base class."""
     from image_match.opensearch_driver import SignatureOpenSearch
 
     d = SignatureOpenSearch(MagicMock(), distance_cutoff=0.2)
     assert d.distance_cutoff == 0.2  # **kwargs -> base distance_cutoff
-    with pytest.raises(TypeError):
-        SignatureOpenSearch(MagicMock(), "idx", "10s", 100, 10000, None, False, 20)
-
-
-def test_parse_duration_values():
-    from image_match.opensearch_driver import _parse_duration
-
-    assert _parse_duration("10s") == 10.0
-    assert _parse_duration("500ms") == 0.5
-    assert _parse_duration("2m") == 120.0
-    assert _parse_duration("10m") == 600.0  # multi-digit: s[:-1] not s[:1]
-    assert _parse_duration("3") == 3.0
-    assert _parse_duration(10) == 10.0  # non-str input via str()
+    d = SignatureOpenSearch(MagicMock(), "idx", "10s", 100, 10000, None, False, 20)
+    assert d.k == 20  # positional *args -> base k, as with SignatureES
 
 
 # --- MongoDB driver --------------------------------------------------------
@@ -916,7 +1017,7 @@ def test_mongo_init_empty_collection():
 def test_mongo_init_loads_index_names():
     from image_match.mongodb_driver import SignatureMongo
 
-    doc = {"path": "x", "signature": [], "simple_word_0": 1, "simple_word_1": 2}
+    doc = {"path": "x", "signature": [], "simple_word_0": 1, "simple_word_1": 2, "simple_note": 3}
     ses = SignatureMongo(_mongo_collection(docs=[doc]))
     assert ses.index_names == ["simple_word_0", "simple_word_1"]
 
@@ -1007,18 +1108,136 @@ def test_get_next_match_cursor_boundary_result():
     get_next_match(rq, {"simple_word_0": 5}, coll, np.ones(64), max_in_cursor=4)
     assert rq.get() == {"m0": {"dist": 0.0, "path": "p", "id": "m0", "metadata": None}}
     rq = Queue()
+    coll.find.return_value.limit.return_value = iter(docs)
     get_next_match(rq, {"simple_word_0": 5}, coll, np.ones(64), max_in_cursor=3)
     assert rq.get() == "STOP"  # 4 docs > 3 -> word skipped entirely
 
 
 def test_mongo_index_collection_args():
-    """create_index must be called with each discovered word field."""
+    """Word fields must be indexed through one wildcard index, not one index per field."""
     from image_match.mongodb_driver import SignatureMongo
 
     coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_5": 2}])
     ses = SignatureMongo(coll)
     ses.index_collection()
-    assert sorted(c.args[0] for c in coll.create_index.call_args_list) == ["simple_word_0", "simple_word_5"]
+    coll.create_index.assert_called_once_with(
+        [("$**", 1)],
+        name="image_match_words",
+        wildcardProjection={"simple_word_0": 1, "simple_word_5": 1},
+    )
+
+
+def test_mongo_index_collection_creates_missing_word_indexes_with_other_indexes():
+    """Unrelated user indexes must not suppress the word indexes."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_5": 2}])
+    coll.index_information.return_value = {
+        "_id_": {"key": [("_id", 1)]},
+        "path_1": {"key": [("path", 1)]},
+    }
+    ses = SignatureMongo(coll)
+    coll.create_index.reset_mock()
+    ses.insert_single_record(_rec())
+    coll.create_index.assert_called_once_with(
+        [("$**", 1)],
+        name="image_match_words",
+        wildcardProjection={"simple_word_0": 1, "simple_word_5": 1},
+    )
+
+
+def test_mongo_word_index_coverage_detection():
+    """Wildcard and legacy per-word indexes must be recognized without false positives."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_5": 2}])
+    ses = SignatureMongo(coll)
+
+    covering_specs = [
+        {"key": [("$**", 1)]},  # unprojected wildcard covers all user fields
+        {"key": [("$**", 1)], "wildcardProjection": {"simple_word_0": 1, "simple_word_5": 1}},
+        {"key": [("$**", 1)], "wildcardProjection": {"unrelated": 0}},  # exclusion wildcard
+        {"key": [("$**", 1)], "wildcardProjection": {"unrelated": 0, "_id": 1}},
+        {"key": [("$**", 1)], "wildcardProjection": {"simple_word_0": 1, "simple_word_5": 1, "_id": 0}},
+        {"key": [("$**", 1)], "wildcardProjection": {"_id": 0}},
+    ]
+    for spec in covering_specs:
+        coll.index_information.return_value = {"_id_": {"key": [("_id", 1)]}, "wp": spec}
+        assert ses._word_indexes_missing() is False
+
+    coll.index_information.return_value = {
+        "_id_": {"key": [("_id", 1)]},
+        "simple_word_0_1": {"key": [("simple_word_0", 1)]},
+        "simple_word_5_1": {"key": [("simple_word_5", -1)]},
+    }
+    assert ses._word_indexes_missing() is False  # legacy per-word layout
+
+    coll.index_information.return_value = {
+        "_id_": {"key": [("_id", 1)]},
+        "unrelated": {"key": [("path", "text")]},
+        "wp": {"key": [("$**", 1)]},
+    }
+    assert ses._word_indexes_missing() is False  # unrecognized indexes do not stop the scan
+
+
+def test_mongo_wildcard_coverage_false_positives():
+    """Incomplete or exclusionary wildcard projections must not suppress word indexing."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_5": 2}])
+    ses = SignatureMongo(coll)
+
+    non_covering_specs = [
+        {"key": [("$**", 1)], "wildcardProjection": {"_id": 1}},
+        {"key": [("$**", 1)], "wildcardProjection": {"simple_word_0": 1}},
+        {"key": [("$**", 1)], "wildcardProjection": {"simple_word_5": 0}},
+        {"key": [("$**", 1)], "wildcardProjection": {"simple_word_0": 1, "_id": 0}},
+    ]
+    for spec in non_covering_specs:
+        coll.index_information.return_value = {"_id_": {"key": [("_id", 1)]}, "wp": spec}
+        assert ses._word_indexes_missing() is True
+
+
+def test_mongo_unusable_indexes_do_not_count_as_word_coverage():
+    """Partial, hidden, text, or compound wildcard indexes must not suppress a usable word index."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_5": 2}])
+    ses = SignatureMongo(coll)
+    full_projection = {"simple_word_0": 1, "simple_word_5": 1}
+
+    non_covering_specs = [
+        {"key": [("simple_word_0", 1)], "partialFilterExpression": {"path": {"$exists": True}}},
+        {"key": [("simple_word_0", 1)], "hidden": True},
+        {"key": [("simple_word_0", "text")]},
+        {"key": [("$**", 1), ("path", 1)], "wildcardProjection": full_projection},
+        {"key": [("$**", 1)], "wildcardProjection": full_projection, "hidden": True},
+        {"key": [("$**", 1)], "wildcardProjection": full_projection, "partialFilterExpression": {"path": {"$exists": True}}},
+    ]
+    for extra_spec in non_covering_specs:
+        specs = {
+            "_id_": {"key": [("_id", 1)]},
+            "other": extra_spec,
+        }
+        if extra_spec["key"][0][0] == "simple_word_0":
+            # Complete the legacy field set with the same unusable kind of index;
+            # coverage must still be rejected rather than stopping at word 0.
+            specs["simple_word_5_1"] = dict(extra_spec)
+            specs["simple_word_5_1"]["key"] = [("simple_word_5", extra_spec["key"][0][1])]
+        coll.index_information.return_value = specs
+        assert ses._word_indexes_missing() is True
+
+
+def test_mongo_index_failure_happens_before_insert():
+    """A failed automatic index setup must not leave a hidden partial write."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[])
+    coll.create_index.side_effect = RuntimeError("index failed")
+    ses = SignatureMongo(coll)
+    with pytest.raises(RuntimeError, match="index failed"):
+        ses.insert_single_record(_rec())
+    coll.insert_one.assert_not_called()
 
 
 def test_get_next_match_find_call_args():
@@ -1054,6 +1273,27 @@ def test_get_next_match_at_cursor_boundary():
     assert rq.get() == "STOP"  # still terminates on the skip path
 
 
+def test_mongo_word_batches_use_isolated_result_queues(monkeypatch):
+    """Timed-out workers must not leak completions into later word batches."""
+    import image_match.mongodb_driver as mongo_mod
+    from image_match.mongodb_driver import SignatureMongo
+
+    queues = []
+
+    def fake_worker(result_q, *args):
+        queues.append(result_q)
+        result_q.put("STOP")
+
+    monkeypatch.setattr(mongo_mod, "get_next_match", fake_worker)
+    coll = _mongo_collection(docs=[{"simple_word_0": 0, "simple_word_1": 100}])
+    ses = SignatureMongo(coll)
+    ses.index_names = ["simple_word_0", "simple_word_1"]
+    ses.search_single_record(_rec(), n_parallel_words=1)
+
+    assert len(queues) == 2
+    assert queues[0] is not queues[1]
+
+
 def test_mongo_insert_creates_indexes_once():
     from image_match.mongodb_driver import SignatureMongo
 
@@ -1064,11 +1304,16 @@ def test_mongo_insert_creates_indexes_once():
     ses.insert_single_record(rec)
     coll.insert_one.assert_called_once()
     assert "timestamp" in rec
-    # only _id index existed -> indexes created
-    assert coll.create_index.call_count == 2
+    _assert_utc_timestamp(rec)
+    # only _id index existed -> one wildcard word index created
+    assert coll.create_index.call_count == 1
 
     coll.reset_mock()
-    coll.index_information.return_value = {"_id_": {}, "w0": {}, "w9": {}}
+    coll.index_information.return_value = {
+        "_id_": {"key": [("_id", 1)]},
+        "simple_word_0_1": {"key": [("simple_word_0", 1)]},
+        "simple_word_9_1": {"key": [("simple_word_9", 1)]},
+    }
     ses.insert_single_record(_rec())
     coll.create_index.assert_not_called()  # already indexed
 
@@ -1089,8 +1334,9 @@ def test_mongo_insert_records_and_delete_image():
     assert ses.insert_records(recs) == 2
     sent = coll.insert_many.call_args.args[0]
     assert [r["path"] for r in sent] == ["a.jpg", "b.jpg"]
-    assert all("timestamp" in r for r in sent)
-    assert coll.create_index.call_count == 2  # lazy index creation on first bulk
+    for rec in sent:
+        _assert_utc_timestamp(rec)
+    assert coll.create_index.call_count == 1  # lazy wildcard index creation on first bulk
 
     coll.delete_many.return_value = MagicMock(deleted_count=3)
     assert ses.delete_image("p") == 3
@@ -1166,6 +1412,38 @@ def test_mongo_search_skips_popular_words():
     coll.find.assert_called_once()
 
 
+def test_get_next_match_pre_filter_cannot_override_word():
+    """A conflicting filter key must intersect with, not replace, the word lookup."""
+    from queue import Queue
+
+    from image_match.mongodb_driver import get_next_match
+
+    rq = Queue()
+    coll = MagicMock()
+    coll.find.return_value.limit.return_value = iter([])
+    get_next_match(
+        rq,
+        {"simple_word_0": 5},
+        coll,
+        np.zeros(64),
+        pre_filter={"simple_word_0": 6, "metadata.t": "x"},
+    )
+    assert coll.find.call_args[0][0] == {"$and": [{"simple_word_0": 5}, {"simple_word_0": 6, "metadata.t": "x"}]}
+
+
+def test_get_next_match_pre_filter_list_is_intersection():
+    """Mongo accepts the list form of the shared PreFilter API."""
+    from queue import Queue
+
+    from image_match.mongodb_driver import get_next_match
+
+    rq = Queue()
+    coll = MagicMock()
+    coll.find.return_value.limit.return_value = iter([])
+    get_next_match(rq, {"simple_word_0": 5}, coll, np.zeros(64), pre_filter=[{"metadata.a": 1}, {"metadata.b": 2}])
+    assert coll.find.call_args[0][0] == {"$and": [{"simple_word_0": 5}, {"metadata.a": 1}, {"metadata.b": 2}]}
+
+
 def test_get_next_match_pre_filter():
     from queue import Queue
 
@@ -1175,8 +1453,8 @@ def test_get_next_match_pre_filter():
     coll = MagicMock()
     coll.find.return_value.limit.return_value = iter([])
     get_next_match(rq, {"simple_word_0": 5}, coll, np.zeros(64), pre_filter={"metadata.t": "x"})
-    # query merged filter + word
-    assert coll.find.call_args[0][0] == {"simple_word_0": 5, "metadata.t": "x"}
+    # query intersects filter + word
+    assert coll.find.call_args[0][0] == {"$and": [{"simple_word_0": 5}, {"metadata.t": "x"}]}
     assert rq.get() == "STOP"  # sentinel always enqueued
 
 
@@ -1220,6 +1498,18 @@ async def test_async_es_search_single_record():
     assert isinstance(r, list)
 
 
+async def test_async_es_search_single_record_does_not_mutate_record():
+    pytest.importorskip("aiohttp", reason="async extras not installed")
+    import copy
+
+    from image_match.elasticsearch_async_driver import AsyncSignatureES
+
+    rec = _rec()
+    before = copy.deepcopy(rec)
+    await AsyncSignatureES(_async_es()).search_single_record(rec)
+    assert rec == before
+
+
 async def test_async_es_ctor_defaults_and_search_call():
     pytest.importorskip("aiohttp", reason="async extras not installed")
     from image_match.elasticsearch_async_driver import AsyncSignatureES
@@ -1252,6 +1542,57 @@ async def test_async_es_args_kwargs_passthrough():
     assert ses.distance_cutoff == 0.2
 
 
+async def test_async_es_search_image_n_threads_limits_orientation_concurrency():
+    pytest.importorskip("aiohttp", reason="async extras not installed")
+    import asyncio
+
+    from image_match.elasticsearch_async_driver import AsyncSignatureES
+
+    ses = AsyncSignatureES(_async_es())
+    active = 0
+    peak = 0
+
+    async def fake_search(rec, pre_filter=None):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return []
+
+    ses.search_single_record = fake_search  # type: ignore[method-assign]
+    await ses.search_image("test.jpg", all_orientations=True, n_threads=2)
+    assert peak <= 2
+
+
+async def test_async_es_search_image_cancels_pending_orientation_queries():
+    """A failing orientation query must not leave sibling backend requests running in the background."""
+    pytest.importorskip("aiohttp", reason="async extras not installed")
+    import asyncio
+
+    from image_match.elasticsearch_async_driver import AsyncSignatureES
+
+    ses = AsyncSignatureES(_async_es())
+    tasks = []
+
+    async def fake_search(rec, pre_filter=None):
+        task = asyncio.current_task()
+        tasks.append(task)
+        if len(tasks) == 1:
+            await asyncio.sleep(0)  # let the sibling queries start first
+            raise RuntimeError("first orientation failed")
+        await asyncio.sleep(60)
+        return []
+
+    ses.search_single_record = fake_search  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="first orientation failed"):
+        await ses.search_image("test.jpg", all_orientations=True)
+
+    assert len(tasks) > 1
+    assert all(task.done() for task in tasks)
+    assert any(task.cancelled() for task in tasks[1:])
+
+
 async def test_async_es_delete_duplicates_call_args():
     pytest.importorskip("aiohttp", reason="async extras not installed")
     from image_match.elasticsearch_async_driver import AsyncSignatureES
@@ -1261,7 +1602,7 @@ async def test_async_es_delete_duplicates_call_args():
     ses = AsyncSignatureES(es)
     await ses.delete_duplicates("p")
     call = es.search.await_args
-    assert call.kwargs["body"] == {"query": {"match": {"path": "p"}}}
+    assert call.kwargs["body"] == {"query": {"bool": {"should": [{"term": {"path.keyword": "p"}}, {"match": {"path": "p"}}], "minimum_should_match": 1}}}
     assert call.kwargs["index"] == "images"
     assert call.kwargs["size"] == 10000  # default delete_duplicates_limit
     es.delete.assert_awaited_once_with(index="images", id="b")
@@ -1314,6 +1655,8 @@ async def test_async_es_insert_records_and_delete_image():
     actions = call.args[1]
     assert [a["_source"]["path"] for a in actions] == ["a.jpg", "b.jpg"]
     assert all(a["_index"] == "idx" and "timestamp" in a["_source"] for a in actions)
+    for action in actions:
+        _assert_utc_timestamp(action["_source"])
     assert call.kwargs == {"refresh": True}
 
     # add_images offloads record generation and forwards kwargs
@@ -1331,6 +1674,12 @@ async def test_async_es_insert_records_and_delete_image():
     )
     assert await ses.delete_image("p") == 2
     assert es.delete.await_count == 2
+    assert all(c.kwargs["index"] == "idx" and c.kwargs["id"] in {"a", "b"} for c in es.delete.await_args_list)
+    assert es.search.await_args.kwargs["size"] == 10000
+
+    es.search = AsyncMock(return_value={"hits": {"hits": []}})
+    assert await ses.delete_image("p", limit=3) == 0
+    assert es.search.await_args.kwargs["size"] == 3
 
 
 async def test_async_es_add_images_chunked():
@@ -1362,13 +1711,19 @@ async def test_async_opensearch_params():
     await ses.search_single_record(_rec())
     call = client.search.await_args
     assert call.kwargs["params"]["size"] == 33
-    assert call.kwargs["params"]["request_timeout"] == 60.0
+    assert call.kwargs["body"]["timeout"] == "1m"
+    assert "request_timeout" not in call.kwargs["params"]
 
     rec = _rec()
     await ses.insert_single_record(rec, refresh_after=True)
     call = client.index.await_args
     assert call.kwargs["body"] is rec
     assert call.kwargs["params"]["refresh"] == "true"
+    _assert_utc_timestamp(rec)
+
+    client.index.reset_mock()
+    await ses.insert_single_record(_rec(), refresh_after=False)
+    assert client.index.await_args.kwargs["params"]["refresh"] == "false"
 
 
 async def test_async_opensearch_ctor_passthrough():
@@ -1389,11 +1744,11 @@ async def test_async_opensearch_ctor_passthrough():
     assert d.minimum_should_match is None
     assert d.use_filter_context is False
 
-    # **kwargs reach the base class; positional *args collide -> TypeError
+    # **kwargs and positional *args reach the base class
     d = AsyncSignatureOpenSearch(_async_es(), distance_cutoff=0.2)
     assert d.distance_cutoff == 0.2
-    with pytest.raises(TypeError):
-        AsyncSignatureOpenSearch(_async_es(), "i", "10s", 100, 10000, None, False, 20)
+    d = AsyncSignatureOpenSearch(_async_es(), "i", "10s", 100, 10000, None, False, 20)
+    assert d.k == 20
 
 
 async def test_async_knn_ctor_and_search_call():
@@ -1409,7 +1764,8 @@ async def test_async_knn_ctor_and_search_call():
     await ses.search_single_record(_rec())
     call = client.search.await_args
     assert call.kwargs["index"] == "images"
-    assert call.kwargs["params"] == {"request_timeout": 10.0}
+    assert call.kwargs["params"] == {}
+    assert call.kwargs["body"]["timeout"] == "10s"
     assert call.kwargs["body"]["query"]["knn"]["signature"]["k"] == 100
 
     ses2 = AsyncSignatureOpenSearchKNN(_async_es(), distance_cutoff=0.2)
@@ -1437,7 +1793,8 @@ def test_knn_ctor_defaults_and_search_call():
     call = client.search.call_args
     assert set(call.kwargs) == {"index", "body", "params"}
     assert call.kwargs["index"] == "images"
-    assert call.kwargs["params"] == {"request_timeout": 10.0}
+    assert call.kwargs["params"] == {}
+    assert call.kwargs["body"]["timeout"] == "10s"
     knn = call.kwargs["body"]["query"]["knn"]["signature"]
     assert knn["k"] == 100  # size forwarded as k
     assert all(type(v) is float for v in knn["vector"])  # dtype=float, not None
@@ -1480,7 +1837,7 @@ def test_knn_insert_delete_and_path_hits_call_args():
     client.search.return_value = {"hits": {"hits": [{"_id": "a", "_source": {"path": "p"}}, {"_id": "b", "_source": {"path": "p"}}]}}
     ses.delete_duplicates("p")
     call = client.search.call_args
-    assert call.kwargs["body"] == {"query": {"match": {"path": "p"}}}
+    assert call.kwargs["body"] == {"query": {"bool": {"should": [{"term": {"path.keyword": "p"}}, {"match": {"path": "p"}}], "minimum_should_match": 1}}}
     assert call.kwargs["index"] == "images"
     assert call.kwargs["size"] == 10000
     client.delete.assert_called_once_with(index="images", id="b")
@@ -1655,6 +2012,17 @@ def test_make_record_content_addresses_in_memory_inputs():
     assert arr_rec["path"].startswith("sha256:")
     assert make_record(arr.copy(), gis, k=16, N=63)["path"] == arr_rec["path"]
     assert make_record(np.zeros_like(arr), gis, k=16, N=63)["path"] != arr_rec["path"]
+
+    from image_match.signature_database_base import _content_addressed_path
+
+    flat = np.arange(12, dtype=np.float32)
+    assert _content_addressed_path(flat.reshape(3, 4)) != _content_addressed_path(flat.reshape(4, 3))
+    assert _content_addressed_path(flat.reshape(3, 4)) != _content_addressed_path(flat.astype(np.float64).reshape(3, 4))
+
+    base = np.arange(24, dtype=np.uint8).reshape(4, 6)
+    view = base[:, ::2]
+    assert not view.flags.c_contiguous
+    assert _content_addressed_path(view) == _content_addressed_path(np.ascontiguousarray(view))
 
 
 def test_add_images_imgs_aliases_and_chunk_alignment():

@@ -60,13 +60,12 @@ def proxy():
         _toxi("DELETE", f"/proxies/{name}")
 
 
-def _make_driver(proxy_url: str, index: str, query_timeout: str = "10s"):
+def _make_driver(proxy_url: str, index: str, query_timeout: str = "10s", transport_timeout: int | None = None):
     module = pytest.importorskip("opensearchpy", reason="opensearch-py not installed")
     from image_match.opensearch_driver import SignatureOpenSearch
 
-    # the driver maps `timeout` to a per-request HTTP timeout, which overrides
-    # any socket-level timeout configured on the client itself
-    return module, SignatureOpenSearch(module.OpenSearch(proxy_url), index=index, timeout=query_timeout)
+    client_kwargs = {} if transport_timeout is None else {"timeout": transport_timeout}
+    return module, SignatureOpenSearch(module.OpenSearch(proxy_url, **client_kwargs), index=index, timeout=query_timeout)
 
 
 def test_search_through_proxy(proxy, requires_download):
@@ -91,9 +90,9 @@ def test_search_fails_when_proxy_disabled(proxy, requires_download):
 
 
 def test_search_times_out_under_latency_toxic(proxy, requires_download):
-    """A latency toxic larger than the query timeout must raise ConnectionTimeout."""
+    """A latency toxic larger than the client transport timeout raises ConnectionTimeout."""
     name, url = proxy
-    module, ses = _make_driver(url, random_index_name(), query_timeout="1s")
+    module, ses = _make_driver(url, random_index_name(), query_timeout="1s", transport_timeout=1)
     wait_until_ready(module.OpenSearch(url), "toxiproxy->opensearch")
     _toxi(
         "POST",

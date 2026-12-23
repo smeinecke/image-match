@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, override
 import numpy as np
 
 from .elasticsearch_driver import format_hits
-from .opensearch_driver import SignatureOpenSearch, _search_params
+from .opensearch_driver import SignatureOpenSearch, _search_params, _with_query_timeout
 from .signature_database_base import PreFilter, SignatureDatabaseBase
 
 if TYPE_CHECKING:
@@ -96,7 +96,7 @@ class SignatureOpenSearchKNN(SignatureOpenSearch):
         Args:
             es (opensearchpy.OpenSearch): an instance of the opensearch-py client
             index (Optional[string]): a name for the OpenSearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an OpenSearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an OpenSearch duration (default '10s')
             size (Optional[int]): number of ANN candidates (k) fetched per
                 search before distance rescoring (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
@@ -129,7 +129,7 @@ class SignatureOpenSearchKNN(SignatureOpenSearch):
             a list of dicts representing matches, filtered by distance_cutoff
 
         """
-        signature = rec.pop("signature")
+        signature = rec["signature"]
         body = build_knn_query(signature, self.size, pre_filter)
 
         hits = self._search(body)["hits"]["hits"]
@@ -139,7 +139,7 @@ class SignatureOpenSearchKNN(SignatureOpenSearch):
     @override
     def _search(self, body: dict[str, Any]) -> Any:
         # the knn query carries its own size in the body (k candidates)
-        return self.es.search(index=self.index, body=body, params=_search_params(self.timeout))
+        return self.es.search(index=self.index, body=_with_query_timeout(body, self.timeout), params=_search_params())
 
 
 def build_knn_query(signature: Any, k: int, pre_filter: PreFilter = None) -> dict[str, Any]:

@@ -1,6 +1,6 @@
 # pyright: reportIncompatibleMethodOverride=false
 # This module intentionally re-declares the synchronous driver API as
-# coroutines — async variants are not LSP-substitutable by design.
+# coroutines - async variants are not LSP-substitutable by design.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, override
@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, override
 import numpy as np
 
 from .opensearch_async_driver import AsyncSignatureOpenSearch
-from .opensearch_driver import _search_params
+from .opensearch_driver import _search_params, _with_query_timeout
 from .opensearch_knn_driver import build_knn_query, format_knn_hits
 from .signature_database_base import PreFilter, SignatureDatabaseBase
 
@@ -48,7 +48,7 @@ class AsyncSignatureOpenSearchKNN(AsyncSignatureOpenSearch):
         Args:
             es (opensearchpy.AsyncOpenSearch): an async opensearch-py client instance
             index (Optional[string]): a name for the OpenSearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an OpenSearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an OpenSearch duration (default '10s')
             size (Optional[int]): number of ANN candidates (k) fetched per
                 search before distance rescoring (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
@@ -71,7 +71,7 @@ class AsyncSignatureOpenSearchKNN(AsyncSignatureOpenSearch):
     @override
     async def _search(self, body: dict[str, Any]) -> Any:
         # the knn query carries its own size in the body (k candidates)
-        return await self.es.search(index=self.index, body=body, params=_search_params(self.timeout))
+        return await self.es.search(index=self.index, body=_with_query_timeout(body, self.timeout), params=_search_params())
 
     @override
     async def search_single_record(self, rec: dict[str, Any], pre_filter: PreFilter = None) -> list[dict[str, Any]]:
@@ -86,7 +86,7 @@ class AsyncSignatureOpenSearchKNN(AsyncSignatureOpenSearch):
             a list of dicts representing matches, filtered by distance_cutoff
 
         """
-        signature = rec.pop("signature")
+        signature = rec["signature"]
         body = build_knn_query(signature, self.size, pre_filter)
 
         hits = (await self._search(body))["hits"]["hits"]

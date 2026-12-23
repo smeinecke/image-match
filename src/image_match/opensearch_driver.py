@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, override
 
 from .elasticsearch_driver import SignatureES
@@ -9,30 +9,19 @@ if TYPE_CHECKING:
     from opensearchpy import OpenSearch
 
 
-def _parse_duration(timeout: str) -> float:
-    """Parse an ES-style duration string ('10s', '500ms', '1m') to seconds."""
-    s = str(timeout).strip()
-    if s.endswith("ms"):
-        return float(s[:-2]) / 1000
-    if s.endswith("s"):
-        return float(s[:-1])
-    if s.endswith("m"):
-        return float(s[:-1]) * 60
-    return float(s)
-
-
-def _search_params(timeout: str, size: int | None = None) -> dict[str, Any]:
+def _search_params(size: int | None = None) -> dict[str, Any]:
     """Build the params dict for an opensearch-py search call.
 
-    opensearch-py reserves the 'timeout'/'request_timeout' kwargs for the
-    HTTP request timeout, so the ES-style query-level duration string is
-    mapped to a numeric request_timeout instead. 'size' likewise goes
-    through params.
+    opensearch-py reserves the 'timeout' kwargs for the HTTP request timeout,
+    so the query-level timeout is carried in the search body instead. 'size'
+    can still go through params.
     """
-    params: dict[str, Any] = {"request_timeout": _parse_duration(timeout)}
-    if size is not None:
-        params["size"] = size
-    return params
+    return {"size": size} if size is not None else {}
+
+
+def _with_query_timeout(body: dict[str, Any], timeout: str) -> dict[str, Any]:
+    """Attach the server-side search timeout without mutating the query body."""
+    return {**body, "timeout": timeout}
 
 
 def _index_kwargs(index: str, rec: dict[str, Any], refresh_after: bool) -> dict[str, Any]:
@@ -41,7 +30,7 @@ def _index_kwargs(index: str, rec: dict[str, Any], refresh_after: bool) -> dict[
     opensearch-py's index() still takes a 'body' parameter, and refresh is a
     params string rather than a bool.
     """
-    rec["timestamp"] = datetime.now()
+    rec["timestamp"] = datetime.now(UTC)
     return {"index": index, "body": rec, "params": {"refresh": "true" if refresh_after else "false"}}
 
 
@@ -51,8 +40,9 @@ class SignatureOpenSearch(SignatureES["OpenSearch"]):
     Shares the record format and query DSL with SignatureES -- OpenSearch is
     API-compatible with Elasticsearch 7.x for the operations used here. The
     only differences are in the opensearch-py client API: index() still takes
-    a 'body' parameter, refresh is a params string, and 'timeout'/'size' are
-    passed through params because opensearch-py reserves those kwargs.
+    a 'body' parameter, refresh is a params string, 'size' is passed through params, and the
+    query timeout is carried in the search body because opensearch-py
+    reserves timeout kwargs for transport timeouts.
 
     Install the client with the 'opensearch' extra:
         pip install image-match2[opensearch]
@@ -90,7 +80,7 @@ class SignatureOpenSearch(SignatureES["OpenSearch"]):
         Args:
             es (opensearchpy.OpenSearch): an instance of the opensearch-py client
             index (Optional[string]): a name for the OpenSearch index (default 'images')
-            timeout (Optional[int]): how long to wait on an OpenSearch query, in seconds (default 10)
+            timeout (Optional[string]): server-side search timeout as an OpenSearch duration (default '10s')
             size (Optional[int]): maximum number of OpenSearch results (default 100)
             delete_duplicates_limit (Optional[int]): maximum number of duplicate candidates
                 scanned per delete_duplicates call (default 10000)
@@ -107,12 +97,12 @@ class SignatureOpenSearch(SignatureES["OpenSearch"]):
         """
         super().__init__(
             es,
-            index=index,
-            timeout=timeout,
-            size=size,
-            delete_duplicates_limit=delete_duplicates_limit,
-            minimum_should_match=minimum_should_match,
-            use_filter_context=use_filter_context,
+            index,
+            timeout,
+            size,
+            delete_duplicates_limit,
+            minimum_should_match,
+            use_filter_context,
             *args,
             **kwargs,
         )
@@ -121,8 +111,8 @@ class SignatureOpenSearch(SignatureES["OpenSearch"]):
     def _search(self, body: dict[str, Any]) -> Any:
         return self.es.search(
             index=self.index,
-            body=body,
-            params=_search_params(self.timeout, self.size),
+            body=_with_query_timeout(body, self.timeout),
+            params=_search_params(self.size),
         )
 
     @override
