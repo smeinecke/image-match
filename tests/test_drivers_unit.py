@@ -783,8 +783,17 @@ def test_build_word_query_body_shape():
     assert body["_source"] == {"excludes": ["simple_word_*"]}
     should = body["query"]["bool"]["should"]
     assert should == [{"term": {f"simple_word_{i}": i * 100}} for i in range(5)]
-    # no minimum_should_match unless requested
-    assert "minimum_should_match" not in body["query"]["bool"]
+    # default to one required word explicitly; adding a filter must not
+    # silently make the word clauses optional in the backend
+    assert body["query"]["bool"]["minimum_should_match"] == 1
+
+
+def test_build_word_query_pre_filter_keeps_word_requirement():
+    """A metadata filter must not make the word disjunction optional."""
+    from image_match.elasticsearch_driver import build_word_query
+
+    body = build_word_query(dict(_rec()), pre_filter={"term": {"metadata.tenant_id": "foo"}})
+    assert body["query"]["bool"]["minimum_should_match"] == 1
 
 
 def test_build_word_query_filter_context_default_msm():
@@ -1038,8 +1047,10 @@ def test_mongo_insert_creates_indexes_once():
     coll = _mongo_collection(docs=[{"simple_word_0": 1, "simple_word_9": 2}])
     ses = SignatureMongo(coll)
     ses.index_names = ["simple_word_0", "simple_word_9"]
-    ses.insert_single_record(_rec())
+    rec = _rec()
+    ses.insert_single_record(rec)
     coll.insert_one.assert_called_once()
+    assert "timestamp" in rec
     # only _id index existed -> indexes created
     assert coll.create_index.call_count == 2
 
@@ -1071,6 +1082,19 @@ def test_mongo_insert_records_and_delete_image():
     coll.delete_many.return_value = MagicMock(deleted_count=3)
     assert ses.delete_image("p") == 3
     coll.delete_many.assert_called_once_with({"path": "p"})
+
+
+def test_mongo_insert_records_empty():
+    """Empty bulk input is a zero-record no-op, as in the Elasticsearch driver."""
+    from image_match.mongodb_driver import SignatureMongo
+
+    coll = _mongo_collection(docs=[{"simple_word_0": 1}])
+    ses = SignatureMongo(coll)
+
+    assert ses.insert_records([]) == 0
+    assert ses.add_images([]) == 0
+    coll.insert_many.assert_not_called()
+    coll.create_index.assert_not_called()
 
 
 def test_mongo_word_query_queue():

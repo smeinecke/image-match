@@ -206,16 +206,19 @@ def build_word_query(
 
     should = [{"term": {word: rec[word]}} for word in rec if word.startswith("simple_word_")]
     body: dict[str, Any] = {"_source": {"excludes": ["simple_word_*"]}}
+    if not should:
+        body["query"] = {"match_none": {}}
+        return body
+
+    msm = 1 if minimum_should_match is None else minimum_should_match
 
     if use_filter_context:
-        word_bool: dict[str, Any] = {"should": should, "minimum_should_match": minimum_should_match or 1}
+        word_bool: dict[str, Any] = {"should": should, "minimum_should_match": msm}
         filters = [pre_filter] if isinstance(pre_filter, dict) else list(pre_filter or [])
         filters.append({"bool": word_bool})
         body["query"] = {"bool": {"filter": filters}}
     else:
-        word_bool = {"should": should}
-        if minimum_should_match is not None:
-            word_bool["minimum_should_match"] = minimum_should_match
+        word_bool = {"should": should, "minimum_should_match": msm}
         if pre_filter is not None:
             word_bool["filter"] = pre_filter
         body["query"] = {"bool": word_bool}

@@ -188,6 +188,7 @@ class SignatureMongo(SignatureDatabaseBase):
             rec (dict): an image record in the format returned by make_record
 
         """
+        rec["timestamp"] = datetime.now()
         self.collection.insert_one(rec)
 
         # if the collection has no indexes (except possibly '_id'), build them
@@ -208,6 +209,9 @@ class SignatureMongo(SignatureDatabaseBase):
             the number of inserted records
 
         """
+        if not records:
+            return 0
+
         for rec in records:
             rec["timestamp"] = datetime.now()
         result = self.collection.insert_many(records)

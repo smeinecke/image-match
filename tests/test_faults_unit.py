@@ -300,13 +300,11 @@ def test_search_image_worker_exception_propagates():
 
 
 def test_build_word_query_no_words():
-    """A record with no simple_word_* fields yields an empty should list;
-    ES interprets that as match-nothing — document the shape."""
+    """A record with no simple_word_* fields must fail closed, not match every document."""
     from image_match.elasticsearch_driver import build_word_query
 
     body = build_word_query({"path": "p", "signature": []})
-    should = body["query"]["bool"]["should"]
-    assert should == []
+    assert body["query"] == {"match_none": {}}
 
 
 # --- migration tool --------------------------------------------------------

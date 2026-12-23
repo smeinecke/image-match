@@ -213,6 +213,49 @@ def test_pre_filter_list(ses):
     assert r[0]["metadata"]["tenant_id"] == "foo"
 
 
+def test_word_query_filter_and_minimum_should_match_semantics(backend, index_name):
+    """Word clauses stay mandatory with filters, and minimum_should_match is honored."""
+    signature = [1, 0] * 324
+    query_words = [101, 102, 103, 104]
+
+    def record(path, words):
+        rec = {
+            "path": path,
+            "signature": list(signature),
+            "metadata": {"tenant_id": "wanted"},
+        }
+        rec.update({f"simple_word_{i}": word for i, word in enumerate(words)})
+        return rec
+
+    query = record("query", query_words)
+    docs = [
+        record("two-overlaps", query_words[:2]),
+        record("one-overlap", query_words[:1]),
+        record("no-overlap", [999]),
+    ]
+    driver = backend.driver(backend.client, index=index_name)
+    for rec in docs:
+        driver.insert_single_record(rec)
+    backend.client.indices.refresh(index=index_name)
+
+    pre_filter = {"term": {"metadata.tenant_id": "wanted"}}
+
+    def paths_for(driver):
+        return {hit["path"] for hit in driver.search_single_record(dict(query), pre_filter=pre_filter)}
+
+    for use_filter_context in (False, True):
+        default_driver = backend.driver(backend.client, index=index_name, use_filter_context=use_filter_context)
+        assert paths_for(default_driver) == {"two-overlaps", "one-overlap"}
+
+        tuned_driver = backend.driver(
+            backend.client,
+            index=index_name,
+            minimum_should_match=2,
+            use_filter_context=use_filter_context,
+        )
+        assert paths_for(tuned_driver) == {"two-overlaps"}
+
+
 def test_nonexistent_index_propagates(backend, requires_download):
     """Fault injection against the real server: querying an index that does
     not exist must surface a NotFoundError, not silently return []."""
